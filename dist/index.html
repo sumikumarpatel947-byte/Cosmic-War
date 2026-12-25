@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+    />
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2304060f'/%3E%3Ccircle cx='16' cy='16' r='9' fill='%23ffd34d' stroke='%238a5a08' stroke-width='2'/%3E%3Ctext x='16' y='21' font-size='13' font-weight='bold' text-anchor='middle' fill='%238a5a08' font-family='sans-serif'%3EC%3C/text%3E%3C/svg%3E"
+    />
+    <title>Stick Heroes: Cosmic War</title>
+    <script type="module" crossorigin src="./assets/index-1MsFsmss.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-CzJsTF4u.css">
+  </head>
+  <body>
+    <div id="app">
+      <div id="game"></div>
+
+      <div id="hud">
+        <div id="coin-hud" class="hud-chip" title="Coins">
+          <span class="coin-dot" aria-hidden="true"></span><span id="coin-count">0</span>
+        </div>
+        <button id="power-btn" type="button" title="Powers &amp; Upgrades (P)" aria-label="Open powers and upgrades">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 8h14l-1.3 10.4a2 2 0 0 1-2 1.6H8.3a2 2 0 0 1-2-1.6L5 8Zm3.5-1.5a3.5 3.5 0 0 1 7 0" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>SHOP</span>
+        </button>
+        <button id="mute-btn" type="button" aria-label="Toggle sound"></button>
+      </div>
+
+      <div id="hp-hud" class="hud-chip">
+        <svg class="hud-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.5 4 5.5v6.2c0 4.7 3.4 8.2 8 9.8 4.6-1.6 8-5.1 8-9.8V5.5l-8-3Z" fill="currentColor"/></svg>
+        <div class="hp-track"><div id="hp-fill"></div></div>
+        <span id="hp-text">100/100</span>
+        <span id="diff-hud" title="Active difficulty">STANDARD</span>
+      </div>
+
+      <div id="power-hud" class="hud-chip">
+        <span class="power-ico" id="power-ico" aria-hidden="true"></span>
+        <span class="power-copy">
+          <span id="power-name">WEB-STRIKER</span>
+          <span id="power-hint">K tap: web-line yank &middot; hold: triple spread</span>
+        </span>
+      </div>
+
+      <div id="onboard-prompt" class="hidden" aria-live="polite">
+        <span class="op-key">A</span><span class="op-key">D</span> move
+        <span class="op-sep">&middot;</span>
+        <span class="op-key">J</span> strike
+        <span class="op-sep">&middot;</span>
+        <span class="op-key">K</span> power
+        <span class="op-sep">&middot;</span>
+        <span class="op-key">L</span> dash
+        <span class="op-sep">&middot;</span>
+        <span class="op-key">W</span> jump
+      </div>
+
+      <div id="wave-gate-hint" class="hidden" aria-live="polite">
+        <span class="wgh-pip" aria-hidden="true"></span>
+        <span class="wgh-title">BARRIER LOCKED</span>
+        <span class="wgh-sep">&middot;</span>
+        <span class="wgh-sub">DEFEAT THE WAVE TO ADVANCE</span>
+      </div>
+
+      <div id="trial-bar" class="hidden">
+        <span id="trial-label">TRIAL</span>
+        <div class="trial-track"><div id="trial-fill"></div></div>
+      </div>
+
+      <div id="powers-panel" class="hidden" role="dialog" aria-modal="true" aria-label="Powers and upgrades">
+        <aside class="pp-drawer">
+          <header class="pp-head">
+            <div class="pp-title">
+              <span class="pp-title-main" id="pp-title">POWERS &amp; UPGRADES</span>
+              <span class="pp-meta">
+                <span class="pp-meta-item">BEST LV <b id="pp-best">1</b></span>
+                <span class="pp-meta-item pp-coins"><span class="coin-dot"></span><b id="pp-coins">0</b></span>
+              </span>
+            </div>
+            <button id="pp-close" type="button" aria-label="Close shop">&#10005;</button>
+          </header>
+          <div class="pp-scroll">
+            <div id="pp-level-banner" class="hidden">
+              <div class="pp-level-title" id="pp-level-title">LEVEL CLEARED</div>
+              <div class="pp-level-sub" id="pp-level-sub"></div>
+              <button id="pp-double" type="button">&#9654; DOUBLE LEVEL COINS</button>
+              <div class="pp-notice hidden" id="pp-notice"></div>
+            </div>
+            <section class="pp-section">
+              <h3 class="pp-section-title">DIFFICULTY <span class="pp-section-hint">change between levels</span></h3>
+              <div class="diff-options" id="drawer-diff" role="group" aria-label="Difficulty">
+                <button type="button" class="diff-btn" data-difficulty="casual">CASUAL</button>
+                <button type="button" class="diff-btn active" data-difficulty="standard">STANDARD</button>
+                <button type="button" class="diff-btn" data-difficulty="veteran">VETERAN</button>
+              </div>
+              <p class="diff-desc" id="drawer-diff-desc"></p>
+            </section>
+            <section class="pp-section">
+              <h3 class="pp-section-title">POWERS</h3>
+              <div id="pp-list"></div>
+            </section>
+            <section class="pp-section">
+              <h3 class="pp-section-title">UPGRADES <span class="pp-section-hint">repeatable &middot; permanent</span></h3>
+              <div id="pp-upgrades"></div>
+            </section>
+          </div>
+          <footer class="pp-foot">
+            <button id="pp-continue" type="button">RESUME</button>
+          </footer>
+        </aside>
+      </div>
+
+      <div id="boss-bar" class="hidden">
+        <div class="boss-label">
+          <span id="boss-label">MINI-BOSS &middot; PHASE 1</span>
+          <span class="boss-pips" id="boss-pips" aria-hidden="true"><i class="on"></i><i></i><i></i></span>
+        </div>
+        <div class="boss-track"><div id="boss-fill"></div></div>
+      </div>
+
+      <div id="qa-overlay" class="hidden"></div>
+
+      <div id="touch-controls" class="hidden">
+        <div class="tc-cluster tc-left">
+          <button type="button" data-t="left" aria-label="Move left">&#9664;</button>
+          <button type="button" data-t="right" aria-label="Move right">&#9654;</button>
+        </div>
+        <div class="tc-cluster tc-right">
+          <button type="button" data-t="dash" aria-label="Dash">DASH</button>
+          <button type="button" data-t="special" aria-label="Special power">SPC</button>
+          <button type="button" data-t="jump" aria-label="Jump">JUMP</button>
+        </div>
+      </div>
+
+      <div id="play-overlay">
+        <div class="panel">
+          <h1>STICK HEROES</h1>
+          <p class="subtitle">COSMIC WAR</p>
+          <div class="diff-pick" id="start-diff">
+            <span class="diff-heading">DIFFICULTY</span>
+            <div class="diff-options" role="group" aria-label="Difficulty">
+              <button type="button" class="diff-btn" data-difficulty="casual">CASUAL</button>
+              <button type="button" class="diff-btn active" data-difficulty="standard">STANDARD</button>
+              <button type="button" class="diff-btn" data-difficulty="veteran">VETERAN</button>
+            </div>
+            <p class="diff-desc" id="start-diff-desc">Intended challenge &middot; 1.0&times; enemy HP &amp; speed &middot; 1.0&times; coins</p>
+          </div>
+          <button id="play-btn" type="button">PLAY</button>
+          <p class="hint">A / D move &middot; W / Space jump &middot; L / Shift dash &middot; J / Click attack &middot; K / Right-click special &middot; P shop</p>
+          <p class="hint hint-touch">Use the on-screen buttons to move, jump, dash and cast powers &middot; tap the screen to attack &middot; tap SHOP to spend coins</p>
+        </div>
+      </div>
+
+      <div id="gameover-overlay" class="hidden">
+        <div class="panel">
+          <h1>DEFEATED</h1>
+          <p class="subtitle">THE COSMOS CLAIMS ANOTHER</p>
+          <div class="go-actions">
+            <button id="retry-btn" type="button">RETRY LEVEL</button>
+            <button id="restart-btn" type="button">RESTART RUN</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </body>
+</html>
