@@ -1,6 +1,13 @@
 export type PowerId = 'web' | 'mech' | 'storm' | 'sovereign' | 'fist';
 export type UpgradeId = 'damage' | 'maxHp' | 'magnet';
 
+export interface PowerStats {
+  /** 1-5 pips shown on the level-clear gear cards. */
+  speed: number;
+  range: number;
+  damage: number;
+}
+
 export interface PowerDef {
   id: PowerId;
   name: string;
@@ -9,6 +16,7 @@ export interface PowerDef {
   css: string;
   tapDesc: string;
   holdDesc: string;
+  stats: PowerStats;
 }
 
 // TEMP-FREE-WEAPONS: all power costs set to 0 for weapon testing.
@@ -22,6 +30,7 @@ export const POWERS: PowerDef[] = [
     css: '#7dffb0',
     tapDesc: 'Web-line: damage + yank enemy toward you',
     holdDesc: 'Triple web spread',
+    stats: { speed: 4, range: 4, damage: 2 },
   },
   {
     id: 'mech',
@@ -31,6 +40,7 @@ export const POWERS: PowerDef[] = [
     css: '#7db4ff',
     tapDesc: 'Repulsor bolt',
     holdDesc: 'Charged chest laser beam',
+    stats: { speed: 2, range: 5, damage: 4 },
   },
   {
     id: 'storm',
@@ -40,6 +50,7 @@ export const POWERS: PowerDef[] = [
     css: '#ffe14d',
     tapDesc: 'Boomerang shock hammer',
     holdDesc: 'Ground lightning slam (breaks shields)',
+    stats: { speed: 3, range: 3, damage: 5 },
   },
   {
     id: 'sovereign',
@@ -49,6 +60,7 @@ export const POWERS: PowerDef[] = [
     css: '#3dff9e',
     tapDesc: 'Emerald arcane bolt',
     holdDesc: 'Arcane shield bubble (4s)',
+    stats: { speed: 3, range: 3, damage: 4 },
   },
   {
     id: 'fist',
@@ -58,6 +70,7 @@ export const POWERS: PowerDef[] = [
     css: '#ffd34d',
     tapDesc: 'Gauntlet shockwave',
     holdDesc: 'ULTIMATE: screen-clearing AoE',
+    stats: { speed: 2, range: 2, damage: 5 },
   },
 ];
 

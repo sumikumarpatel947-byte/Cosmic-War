@@ -48,12 +48,21 @@ import {
   levelClearReward,
 } from '../game/powers';
 import { WaveManager } from '../game/WaveManager';
-import { touch, resetTouch } from '../game/touch';
+import {
+  touch,
+  resetTouch,
+  consumeTouchMelee,
+  consumeTouchSwap,
+} from '../game/touch';
+import { powerGearIcon } from '../ui/cardIcons';
 import { sound } from '../game/sound';
 import { bootState, qaMode } from '../game/boot';
 import { triggerMidgameAd, triggerRewardedAd } from '../platform/crazygamesStub';
 
 export { ARENA_W };
+
+/** Flat coin grant for one completed rewarded-ad view on the level-clear card. */
+const AD_REWARD_COINS = 30;
 
 interface MoverRuntime {
   def: MovingPlatformDef;
@@ -289,12 +298,20 @@ export class PlayScene extends Phaser.Scene {
   private ppCoinsEl!: HTMLElement | null;
   private ppTitleEl!: HTMLElement | null;
   private ppCloseEl!: HTMLElement | null;
-  private ppLevelBannerEl!: HTMLElement | null;
-  private ppLevelTitleEl!: HTMLElement | null;
-  private ppLevelSubEl!: HTMLElement | null;
-  private ppDoubleEl!: HTMLButtonElement | null;
-  private ppNoticeEl!: HTMLElement | null;
   private ppContinueEl!: HTMLButtonElement | null;
+  private lcOverlay: HTMLElement | null = null;
+  private lcCardsEl: HTMLElement | null = null;
+  private lcTitleEl: HTMLElement | null = null;
+  private lcCoinsEl: HTMLElement | null = null;
+  private lcScoreEl: HTMLElement | null = null;
+  private lcAdBtn: HTMLButtonElement | null = null;
+  private lcAdMainEl: HTMLElement | null = null;
+  private lcAdSubEl: HTMLElement | null = null;
+  private lcNoticeEl: HTMLElement | null = null;
+  private lcNextEl: HTMLButtonElement | null = null;
+  private scoreEl: HTMLElement | null = null;
+  private worldHpBg: Phaser.GameObjects.Rectangle | null = null;
+  private worldHpFill: Phaser.GameObjects.Rectangle | null = null;
   private hpFill!: HTMLElement | null;
   private hpTextEl!: HTMLElement | null;
   private gameOverEl!: HTMLElement | null;
@@ -305,6 +322,10 @@ export class PlayScene extends Phaser.Scene {
   private bossShown = false;
   private saveDirty = false;
   private saveFlushT = 0;
+  private levelScore = 0;
+  private lastScoreText = '';
+  /** Incremented whenever any ad/reward flow is started or invalidated. */
+  private adSeq = 0;
 
   /* ---------------- Progression state ---------------- */
   private betweenLevels = false;
@@ -356,10 +377,11 @@ export class PlayScene extends Phaser.Scene {
   private onDoubleCoins = (): void => {
     (document.activeElement as HTMLElement | null)?.blur?.();
     if (
+      !this.started ||
       !this.betweenLevels ||
+      this.gameOver ||
       this.rewardClaimed ||
-      this.pendingAd ||
-      this.levelReward <= 0
+      this.pendingAd
     ) {
       return;
     }
@@ -367,8 +389,11 @@ export class PlayScene extends Phaser.Scene {
     sound.ui();
     this.pendingAd = true;
     this.shopNotice = 'LOADING REWARDED AD…';
-    this.renderPowerPanel();
+    this.renderLevelClear();
+    const seq = ++this.adSeq;
     triggerRewardedAd((rewarded: boolean) => {
+      // Stale callback from an earlier ad, reset or shutdown: ignore entirely.
+      if (seq !== this.adSeq) return;
       this.pendingAd = false;
       if (
         !this.ready ||
@@ -376,21 +401,36 @@ export class PlayScene extends Phaser.Scene {
         this.gameOver ||
         !this.betweenLevels
       ) {
+        this.renderLevelClear();
         return;
       }
       if (rewarded && !this.rewardClaimed) {
         this.rewardClaimed = true;
-        this.grantCoins(this.levelReward);
+        this.grantCoins(AD_REWARD_COINS);
+        this.addScore(AD_REWARD_COINS * 5);
         this.persistSave();
         this.saveDirty = false;
         this.saveFlushT = 0;
-        this.shopNotice = `BONUS CLAIMED: +${this.levelReward} COINS`;
+        this.shopNotice = `BONUS CLAIMED: +${AD_REWARD_COINS} COINS`;
         sound.buy();
       } else {
         this.shopNotice = 'AD NOT COMPLETED — NO BONUS';
       }
-      this.renderPowerPanel();
+      this.renderLevelClear();
     });
+  };
+  private onPauseBtn = (): void => {
+    (document.activeElement as HTMLElement | null)?.blur?.();
+    if (!this.started || this.gameOver || !this.ready) return;
+    sound.unlock();
+    this.togglePowers();
+  };
+  private onLcNext = (): void => {
+    (document.activeElement as HTMLElement | null)?.blur?.();
+    if (!this.betweenLevels || this.pendingAd) return;
+    sound.unlock();
+    sound.ui();
+    this.continueToNextLevel();
   };
   private onRestartBtn = (): void => {
     (document.activeElement as HTMLElement | null)?.blur?.();
@@ -616,6 +656,11 @@ export class PlayScene extends Phaser.Scene {
     this.rewardClaimed = false;
     this.pendingAd = false;
     this.shopNotice = '';
+    this.levelScore = 0;
+    this.lastScoreText = '';
+    this.adSeq = 0;
+    this.worldHpBg = null;
+    this.worldHpFill = null;
     this.dmgMult = 1;
     this.magnetRadius = BASE_MAGNET_RADIUS;
     this.levelObjects = [];
@@ -663,6 +708,16 @@ export class PlayScene extends Phaser.Scene {
     this.powerOverlay = this.add
       .image(this.player.x, this.player.y, `pw-${this.save.equipped}`)
       .setDepth(5.5);
+    // World-space mini HP bar floating just above the hero's head.
+    this.worldHpBg = this.add
+      .rectangle(this.player.x, this.player.y - 68, 52, 9, 0x041225, 0.86)
+      .setDepth(9.4)
+      .setStrokeStyle(1, 0x9feaff, 0.7)
+      .setVisible(false);
+    this.worldHpFill = this.add
+      .rectangle(this.player.x, this.player.y - 68, 48, 5, 0x3dff9e, 1)
+      .setDepth(9.5)
+      .setVisible(false);
     this.buildAnims();
     this.buildInput();
     this.buildParticles();
@@ -697,12 +752,18 @@ export class PlayScene extends Phaser.Scene {
     this.ppCoinsEl = document.getElementById('pp-coins');
     this.ppTitleEl = document.getElementById('pp-title');
     this.ppCloseEl = document.getElementById('pp-close');
-    this.ppLevelBannerEl = document.getElementById('pp-level-banner');
-    this.ppLevelTitleEl = document.getElementById('pp-level-title');
-    this.ppLevelSubEl = document.getElementById('pp-level-sub');
-    this.ppDoubleEl = document.getElementById('pp-double') as HTMLButtonElement | null;
-    this.ppNoticeEl = document.getElementById('pp-notice');
     this.ppContinueEl = document.getElementById('pp-continue') as HTMLButtonElement | null;
+    this.lcOverlay = document.getElementById('level-clear-overlay');
+    this.lcCardsEl = document.getElementById('lc-cards');
+    this.lcTitleEl = document.getElementById('lc-title');
+    this.lcCoinsEl = document.getElementById('lc-coins');
+    this.lcScoreEl = document.getElementById('lc-score');
+    this.lcAdBtn = document.getElementById('lc-reward-ad') as HTMLButtonElement | null;
+    this.lcAdMainEl = document.getElementById('lc-ad-main');
+    this.lcAdSubEl = document.getElementById('lc-ad-sub');
+    this.lcNoticeEl = document.getElementById('lc-notice');
+    this.lcNextEl = document.getElementById('lc-next') as HTMLButtonElement | null;
+    this.scoreEl = document.getElementById('score-count');
     this.hpFill = document.getElementById('hp-fill');
     this.hpTextEl = document.getElementById('hp-text');
     this.gameOverEl = document.getElementById('gameover-overlay');
@@ -714,6 +775,7 @@ export class PlayScene extends Phaser.Scene {
 
     this.gameOverEl?.classList.add('hidden');
     this.powersPanel?.classList.add('hidden');
+    this.setLevelClearVisible(false);
     this.trialBarEl?.classList.add('hidden');
     this.bossBar?.classList.add('hidden');
 
@@ -721,14 +783,20 @@ export class PlayScene extends Phaser.Scene {
       .getElementById('power-btn')
       ?.addEventListener('click', this.onPowerBtn);
     document
+      .getElementById('pause-btn')
+      ?.addEventListener('click', this.onPauseBtn);
+    document
       .getElementById('pp-close')
       ?.addEventListener('click', this.onPpClose);
     document
       .getElementById('pp-continue')
       ?.addEventListener('click', this.onPpContinue);
     document
-      .getElementById('pp-double')
+      .getElementById('lc-reward-ad')
       ?.addEventListener('click', this.onDoubleCoins);
+    document
+      .getElementById('lc-next')
+      ?.addEventListener('click', this.onLcNext);
     this.powersPanel?.addEventListener('click', this.onPpBackdrop);
     document
       .getElementById('retry-btn')
@@ -754,6 +822,7 @@ export class PlayScene extends Phaser.Scene {
 
     this.syncDifficultyUI();
     this.syncPowerOverlay();
+    this.updateScoreHud();
     this.updatePowerHud();
     this.updateHpHud();
     this.updateBossBar();
@@ -770,14 +839,20 @@ export class PlayScene extends Phaser.Scene {
       .getElementById('power-btn')
       ?.removeEventListener('click', this.onPowerBtn);
     document
+      .getElementById('pause-btn')
+      ?.removeEventListener('click', this.onPauseBtn);
+    document
       .getElementById('pp-close')
       ?.removeEventListener('click', this.onPpClose);
     document
       .getElementById('pp-continue')
       ?.removeEventListener('click', this.onPpContinue);
     document
-      .getElementById('pp-double')
+      .getElementById('lc-reward-ad')
       ?.removeEventListener('click', this.onDoubleCoins);
+    document
+      .getElementById('lc-next')
+      ?.removeEventListener('click', this.onLcNext);
     this.powersPanel?.removeEventListener('click', this.onPpBackdrop);
     document
       .getElementById('retry-btn')
@@ -819,9 +894,13 @@ export class PlayScene extends Phaser.Scene {
     this.gameOver = false;
     this.betweenLevels = false;
     this.pendingAd = false;
+    this.adSeq++;
+    this.worldHpBg = null;
+    this.worldHpFill = null;
     if (this.physics.world.isPaused) this.physics.world.resume();
     this.gameOverEl?.classList.add('hidden');
     this.powersPanel?.classList.add('hidden');
+    this.setLevelClearVisible(false);
     this.trialBarEl?.classList.add('hidden');
     this.promptEl?.classList.add('hidden');
     this.ready = false;
@@ -892,6 +971,20 @@ export class PlayScene extends Phaser.Scene {
     if (this.coinEl) this.coinEl.textContent = String(this.coinCount);
   }
 
+  private addScore(points: number): void {
+    const n = Math.max(0, Math.floor(points));
+    if (n <= 0) return;
+    this.levelScore += n;
+    this.updateScoreHud();
+  }
+
+  private updateScoreHud(): void {
+    const text = String(this.levelScore);
+    if (text === this.lastScoreText) return;
+    this.lastScoreText = text;
+    if (this.scoreEl) this.scoreEl.textContent = text;
+  }
+
   private grantCoins(amount: number): void {
     const n = Math.max(0, Math.floor(amount));
     if (n <= 0) return;
@@ -941,6 +1034,7 @@ export class PlayScene extends Phaser.Scene {
     if (!this.trial) this.player.powerId = this.save.equipped;
     this.syncPowerOverlay();
     this.updatePowerHud();
+    if (this.betweenLevels) this.renderLevelClear();
   }
 
   startMatch(): void {
@@ -948,6 +1042,8 @@ export class PlayScene extends Phaser.Scene {
     this.started = true;
     this.gameOver = false;
     this.paused = false;
+    this.levelScore = 0;
+    this.updateScoreHud();
     this.syncPhysicsPause();
     this.resetInputState();
     this.syncDifficultyUI();
@@ -3472,6 +3568,7 @@ export class PlayScene extends Phaser.Scene {
     this.rewardClaimed = false;
     this.shopNotice = '';
     this.grantCoins(this.levelReward);
+    this.addScore(50 + cleared * 10);
     if (cleared + 1 > this.save.highestLevel) {
       this.save.highestLevel = cleared + 1;
     }
@@ -3482,8 +3579,10 @@ export class PlayScene extends Phaser.Scene {
     this.updatePowerHud();
     this.updateHpHud();
 
+    const seq = ++this.adSeq;
     this.pendingAd = true;
     triggerMidgameAd(() => {
+      if (seq !== this.adSeq) return;
       this.pendingAd = false;
       if (
         !this.ready ||
@@ -3499,11 +3598,13 @@ export class PlayScene extends Phaser.Scene {
 
   private continueToNextLevel(): void {
     if (!this.betweenLevels || this.pendingAd) return;
+    this.adSeq++;
     this.betweenLevels = false;
     this.levelReward = 0;
     this.rewardClaimed = false;
     this.shopNotice = '';
     this.powersPanel?.classList.add('hidden');
+    this.setLevelClearVisible(false);
     const next = this.waves.level + 1;
     this.resetForLevel(next);
     this.showBanner(`LEVEL ${next}`, `${this.plan.theme.name.toUpperCase()} · ${this.plan.theme.tagline}`);
@@ -3582,11 +3683,14 @@ export class PlayScene extends Phaser.Scene {
     this.fxGroup?.clear(true, true);
     this.clearLevelObjects();
     this.flushSave();
+    this.adSeq++;
     this.betweenLevels = false;
     this.levelReward = 0;
     this.rewardClaimed = false;
     this.pendingAd = false;
     this.shopNotice = '';
+    this.levelScore = 0;
+    this.updateScoreHud();
     this.trial = null;
     this.trialOrbTimer = 12;
     this.lastTrialPct = -1;
@@ -3599,6 +3703,7 @@ export class PlayScene extends Phaser.Scene {
     this.gameOver = false;
     this.paused = false;
     this.powersPanel?.classList.add('hidden');
+    this.setLevelClearVisible(false);
     this.gameOverEl?.classList.add('hidden');
     if (level > this.save.highestLevel) {
       this.save.highestLevel = level;
@@ -3642,6 +3747,7 @@ export class PlayScene extends Phaser.Scene {
   private triggerGameOver(): void {
     if (this.gameOver) return;
     this.gameOver = true;
+    this.adSeq++;
     this.betweenLevels = false;
     this.pendingAd = false;
     this.pendingLevelUp = false;
@@ -3649,6 +3755,7 @@ export class PlayScene extends Phaser.Scene {
     this.trial = null;
     this.hitStopMs = 0;
     this.powersPanel?.classList.add('hidden');
+    this.setLevelClearVisible(false);
     this.promptEl?.classList.add('hidden');
     this.trialBarEl?.classList.add('hidden');
     this.clearTransient();
@@ -4777,6 +4884,12 @@ export class PlayScene extends Phaser.Scene {
 
   /* ---------------- Powers panel ---------------- */
 
+  /** Toggles the level-clear overlay and hides gameplay HUD underneath it. */
+  private setLevelClearVisible(visible: boolean): void {
+    this.lcOverlay?.classList.toggle('hidden', !visible);
+    document.body.classList.toggle('level-clear-open', visible);
+  }
+
   private togglePowers(): void {
     if (this.paused) this.closePowers();
     else this.openPowers();
@@ -4784,26 +4897,34 @@ export class PlayScene extends Phaser.Scene {
 
   private openPowers(): void {
     if (!this.started || this.gameOver) return;
-    if (this.paused && !this.betweenLevels) return;
-    if (!this.paused) {
-      this.paused = true;
-      this.pendingAttack = false;
-      this.specPrev = false;
-      this.specHoldT = 0;
-      this.resetInputState();
-      // Clean neutral framing while the shop drawer is open; dynamic zoom
-      // eases back in once play resumes.
-      this.resetCameraFx();
-      this.syncPhysicsPause();
+    // Between levels the dedicated hex-card overlay takes over; the slide-in
+    // shop drawer stays reserved for mid-level pauses.
+    if (this.betweenLevels) {
+      this.powersPanel?.classList.add('hidden');
+      this.setLevelClearVisible(true);
+      this.renderLevelClear();
+      this.updateHpHud();
+      return;
     }
+    if (this.paused) return;
+    this.paused = true;
+    this.pendingAttack = false;
+    this.specPrev = false;
+    this.specHoldT = 0;
+    this.resetInputState();
+    // Clean neutral framing while the shop drawer is open; dynamic zoom
+    // eases back in once play resumes.
+    this.resetCameraFx();
+    this.syncPhysicsPause();
     this.powersPanel?.classList.remove('hidden');
     this.syncDifficultyUI();
     this.renderPowerPanel();
+    this.updateHpHud();
     sound.ui();
   }
 
   private closePowers(): void {
-    // Between levels the drawer is advanced only with the Continue button.
+    // Between levels the overlay is advanced only with the Next Level button.
     if (this.betweenLevels || this.pendingAd) return;
     this.powersPanel?.classList.add('hidden');
     if (this.paused) {
@@ -4817,54 +4938,188 @@ export class PlayScene extends Phaser.Scene {
       this.zoomTarget = 1;
       this.zoomKick = 0;
       this.syncPhysicsPause();
+      this.updateHpHud();
     }
   }
 
-  private renderLevelBanner(): void {
-    if (!this.ppLevelBannerEl) return;
-    if (!this.betweenLevels) {
-      this.ppLevelBannerEl.classList.add('hidden');
-      return;
+  /** Builds the post-wave overlay: header, hex gear cards, ad card and CTA. */
+  private renderLevelClear(): void {
+    if (this.lcTitleEl) {
+      this.lcTitleEl.textContent = `LEVEL CLEARED · COINS EARNED: ${this.levelReward}`;
     }
-    this.ppLevelBannerEl.classList.remove('hidden');
-    if (this.ppLevelTitleEl) {
-      this.ppLevelTitleEl.textContent = `LEVEL ${this.waves.level} CLEARED`;
-    }
-    if (this.ppLevelSubEl) {
-      const bonus = this.rewardClaimed ? ` · BONUS +${this.levelReward}` : '';
-      this.ppLevelSubEl.textContent = `+${this.levelReward} COINS EARNED${bonus}`;
-    }
-    if (this.ppDoubleEl) {
-      const claimed = this.rewardClaimed;
-      this.ppDoubleEl.disabled =
-        claimed || this.pendingAd || this.levelReward <= 0;
-      this.ppDoubleEl.textContent = claimed
-        ? `✓ BONUS CLAIMED (+${this.levelReward})`
-        : `▶ DOUBLE LEVEL COINS (+${this.levelReward})`;
-    }
-    if (this.ppNoticeEl) {
-      if (this.shopNotice) {
-        this.ppNoticeEl.textContent = this.shopNotice;
-        this.ppNoticeEl.classList.remove('hidden');
-      } else {
-        this.ppNoticeEl.textContent = '';
-        this.ppNoticeEl.classList.add('hidden');
+    if (this.lcCoinsEl) this.lcCoinsEl.textContent = String(this.save.coins);
+    if (this.lcScoreEl) this.lcScoreEl.textContent = String(this.levelScore);
+
+    if (this.lcCardsEl) {
+      this.lcCardsEl.innerHTML = '';
+      for (const def of POWERS) {
+        const unlocked = isUnlocked(this.save, def.id);
+        const equipped = this.save.equipped === def.id;
+        const afford = unlocked || def.cost === 0 || this.save.coins >= def.cost;
+        const state = equipped ? 'equipped' : unlocked ? 'owned' : 'locked';
+
+        const card = document.createElement('button');
+        card.type = 'button';
+        card.className = 'lc-card';
+        card.dataset.power = def.id;
+        card.dataset.state = state;
+        card.style.setProperty('--gear', def.css);
+        if (!afford) card.classList.add('unaffordable');
+        card.disabled = equipped || !afford;
+
+        const label = equipped
+          ? `${def.name} equipped`
+          : unlocked
+            ? `Equip ${def.name}`
+            : afford
+              ? `Unlock ${def.name} for ${def.cost} coins`
+              : `${def.name} costs ${def.cost} coins`;
+        card.setAttribute('aria-label', label);
+
+        const frame = document.createElement('span');
+        frame.className = 'lc-hex-frame';
+        const inner = document.createElement('span');
+        inner.className = 'lc-hex-inner';
+
+        const flag = document.createElement('span');
+        flag.className = 'lc-flag';
+        flag.textContent = equipped ? 'EQUIPPED' : unlocked ? 'OWNED' : 'UNLOCK';
+        const gear = document.createElement('span');
+        gear.className = 'lc-gear';
+        gear.innerHTML = powerGearIcon(def.id);
+        inner.append(flag, gear);
+        frame.appendChild(inner);
+
+        const name = document.createElement('span');
+        name.className = 'lc-name';
+        name.textContent = def.name.toUpperCase();
+
+        const stats = document.createElement('span');
+        stats.className = 'lc-stats';
+        const rows: Array<[string, number]> = [
+          ['Speed', def.stats.speed],
+          ['Range', def.stats.range],
+          ['Damage', def.stats.damage],
+        ];
+        for (const [statName, value] of rows) {
+          const row = document.createElement('span');
+          row.className = 'lc-stat';
+          const statLabel = document.createElement('span');
+          statLabel.className = 'lc-stat-label';
+          statLabel.textContent = statName;
+          const bar = document.createElement('span');
+          bar.className = 'lc-bar';
+          const fill = document.createElement('i');
+          fill.style.width = `${Math.max(8, Math.min(100, (value / 5) * 100))}%`;
+          bar.appendChild(fill);
+          row.append(statLabel, bar);
+          stats.appendChild(row);
+        }
+
+        const price = document.createElement('span');
+        price.className = 'lc-price';
+        if (unlocked) {
+          price.textContent = 'OWNED';
+        } else {
+          const dot = document.createElement('span');
+          dot.className = 'coin-dot';
+          price.append(dot, document.createTextNode(def.cost === 0 ? 'FREE' : String(def.cost)));
+        }
+
+        const cta = document.createElement('span');
+        cta.className = 'lc-cta';
+        cta.textContent = equipped
+          ? 'EQUIPPED'
+          : unlocked
+            ? 'EQUIP'
+            : afford
+              ? def.cost === 0
+                ? 'UNLOCK · FREE'
+                : 'UNLOCK'
+              : `NEED ${def.cost}`;
+
+        card.append(frame, name, stats, price, cta);
+        card.addEventListener('click', () => {
+          if (!this.betweenLevels || !this.started || this.pendingAd) return;
+          const nowUnlocked = isUnlocked(this.save, def.id);
+          if (!nowUnlocked) {
+            if (!buyPower(this.save, def.id)) {
+              sound.clang();
+              return;
+            }
+            equipPower(this.save, def.id);
+            sound.buy();
+          } else {
+            if (!equipPower(this.save, def.id)) return;
+            sound.ui();
+          }
+          this.afterPurchase();
+        });
+        this.lcCardsEl.appendChild(card);
       }
     }
+
+    const claimed = this.rewardClaimed;
+    if (this.lcAdBtn) {
+      this.lcAdBtn.disabled = claimed || this.pendingAd;
+      this.lcAdBtn.classList.toggle('claimed', claimed);
+      this.lcAdBtn.setAttribute(
+        'aria-label',
+        claimed
+          ? 'Rewarded ad bonus already claimed'
+          : `Watch a rewarded ad for ${AD_REWARD_COINS} bonus coins`,
+      );
+    }
+    if (this.lcAdMainEl) {
+      this.lcAdMainEl.textContent = this.pendingAd
+        ? 'LOADING…'
+        : claimed
+          ? `+${AD_REWARD_COINS} CLAIMED`
+          : `+${AD_REWARD_COINS} COINS`;
+    }
+    if (this.lcAdSubEl) {
+      this.lcAdSubEl.textContent = this.pendingAd
+        ? 'Please wait'
+        : claimed
+          ? 'Bonus secured'
+          : 'Watch ad?';
+    }
+    if (this.lcNextEl) {
+      this.lcNextEl.disabled = this.pendingAd;
+    }
+    if (this.lcNoticeEl) {
+      this.lcNoticeEl.textContent = this.shopNotice;
+      this.lcNoticeEl.classList.toggle('hidden', !this.shopNotice);
+    }
+  }
+
+  /** Touch SWAP: cycles through unlocked powers mid-run. */
+  private cycleEquippedPower(): void {
+    if (!this.save) return;
+    const owned = POWERS.filter((p) => isUnlocked(this.save, p.id));
+    if (owned.length <= 1) {
+      sound.clang();
+      this.floatingText(this.player.x, this.player.y - 92, 'NO OTHER GEAR', '#9feaff');
+      return;
+    }
+    const idx = owned.findIndex((p) => p.id === this.save.equipped);
+    const next = owned[(idx + 1) % owned.length];
+    if (!equipPower(this.save, next.id)) return;
+    this.afterPurchase();
+    if (!this.betweenLevels) this.renderPowerPanel();
+    sound.ui();
+    this.floatingText(this.player.x, this.player.y - 92, next.name.toUpperCase(), next.css);
   }
 
   private renderPowerPanel(): void {
     if (this.ppBestEl) this.ppBestEl.textContent = String(this.save.highestLevel);
     if (this.ppCoinsEl) this.ppCoinsEl.textContent = String(this.save.coins);
     if (this.ppTitleEl) this.ppTitleEl.textContent = 'POWERS & UPGRADES';
-    this.ppCloseEl?.classList.toggle('hidden', this.betweenLevels);
+    this.ppCloseEl?.classList.remove('hidden');
     if (this.ppContinueEl) {
-      this.ppContinueEl.textContent = this.betweenLevels
-        ? 'NEXT LEVEL ▸'
-        : 'RESUME';
-      this.ppContinueEl.disabled = this.pendingAd;
+      this.ppContinueEl.textContent = 'RESUME';
+      this.ppContinueEl.disabled = false;
     }
-    this.renderLevelBanner();
     this.renderPowerList();
     this.renderUpgradeList();
   }
@@ -5057,15 +5312,41 @@ export class PlayScene extends Phaser.Scene {
       0,
       Math.min(100, Math.ceil((this.player.hp / this.player.maxHp) * 100)),
     );
-    if (pct === this.lastHpPct) return;
-    this.lastHpPct = pct;
-    this.hpFill.style.width = `${pct}%`;
-    this.hpFill.style.background =
-      pct > 50
-        ? 'linear-gradient(90deg, #2ee6ff, #3dff9e)'
-        : pct > 25
-          ? 'linear-gradient(90deg, #ffd34d, #ffb35c)'
-          : 'linear-gradient(90deg, #ff4d6d, #ff7a3c)';
+    if (pct !== this.lastHpPct) {
+      this.lastHpPct = pct;
+      this.hpFill.style.width = `${pct}%`;
+      this.hpFill.style.background =
+        pct > 50
+          ? 'linear-gradient(90deg, #2ee6ff, #3dff9e)'
+          : pct > 25
+            ? 'linear-gradient(90deg, #ffd34d, #ffb35c)'
+            : 'linear-gradient(90deg, #ff4d6d, #ff7a3c)';
+    }
+    this.updateWorldHpBar(pct);
+  }
+
+  /** Keeps the lightweight two-rectangle HP bar glued above the hero's head. */
+  private updateWorldHpBar(pct: number): void {
+    if (!this.worldHpBg || !this.worldHpFill) return;
+    const show =
+      !!this.started &&
+      !this.gameOver &&
+      !this.paused &&
+      !this.betweenLevels;
+    this.worldHpBg.setVisible(show);
+    this.worldHpFill.setVisible(show);
+    if (!show) return;
+    const x = Math.round(this.player.x);
+    const y = Math.round(this.player.y - 68);
+    const innerW = 48;
+    const fillW = Math.max(0.001, (innerW * pct) / 100);
+    this.worldHpBg.setPosition(x, y);
+    this.worldHpFill.setPosition(x - innerW / 2 + fillW / 2, y);
+    this.worldHpFill.setDisplaySize(fillW, 5);
+    this.worldHpFill.setFillStyle(
+      pct > 50 ? 0x3dff9e : pct > 25 ? 0xffd34d : 0xff5c6c,
+      1,
+    );
   }
 
   private floatingText(x: number, y: number, text: string, color: string): void {
@@ -5099,6 +5380,16 @@ export class PlayScene extends Phaser.Scene {
 
   private onEnemyKilled(e: Enemy): void {
     sound.enemyDie();
+    const scores: Record<string, number> = {
+      brawler: 10,
+      brute: 25,
+      caster: 15,
+      striker: 15,
+      summoner: 20,
+      construct: 10,
+      boss: 100,
+    };
+    this.addScore(scores[e.kind] ?? 10);
     // Pit deaths happen deep below the floor; drop their coins at the pit rim
     // on the nearest solid ledge and scatter them away from the hole so the
     // reward is never lost to the abyss.
@@ -5447,7 +5738,8 @@ export class PlayScene extends Phaser.Scene {
     this.prevJump = jumpDown;
     this.prevDash = dashDown;
 
-    if (this.justDown(this.kJ)) this.pendingAttack = true;
+    if (this.justDown(this.kJ) || consumeTouchMelee()) this.pendingAttack = true;
+    if (consumeTouchSwap()) this.cycleEquippedPower();
     const attackPressed = this.pendingAttack;
     this.pendingAttack = false;
 
@@ -5604,6 +5896,7 @@ export class PlayScene extends Phaser.Scene {
       if (done) {
         if (coin.collected) {
           this.grantCoins(1);
+          this.addScore(2);
           sound.coin();
           this.sparksCoin.explode(8, coin.x, coin.y);
         }
