@@ -11,8 +11,8 @@
       href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2304060f'/%3E%3Ccircle cx='16' cy='16' r='9' fill='%23ffd34d' stroke='%238a5a08' stroke-width='2'/%3E%3Ctext x='16' y='21' font-size='13' font-weight='bold' text-anchor='middle' fill='%238a5a08' font-family='sans-serif'%3EC%3C/text%3E%3C/svg%3E"
     />
     <title>Stick Heroes: Cosmic War</title>
-    <script type="module" crossorigin src="./assets/index-BPFijBxk.js"></script>
-    <link rel="stylesheet" crossorigin href="./assets/index-BgfG4cUB.css">
+    <script type="module" crossorigin src="./assets/index-BxPqpnlY.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-BH_BfJ2_.css">
   </head>
   <body>
     <div id="app">
@@ -177,39 +177,54 @@
 
       <div id="qa-overlay" class="hidden"></div>
 
-      <!-- Touch controls: D-pad/virtual stick + three action buttons. -->
+      <!-- Touch controls: movement-only joystick + separate Jump / Sprint / Attack / Power buttons. -->
       <div id="touch-controls" class="hidden" aria-label="Touch controls">
         <div class="tc-pad-wrap">
-          <div id="tc-pad" class="tc-pad" role="group" aria-label="Move, jump and dash pad">
+          <div id="tc-pad" class="tc-pad" role="group" aria-label="Movement joystick">
             <span class="tc-pad-ring" aria-hidden="true"></span>
-            <span class="tc-chev tc-chev-up" aria-hidden="true"></span>
-            <span class="tc-chev tc-chev-down" aria-hidden="true"></span>
             <span class="tc-chev tc-chev-left" aria-hidden="true"></span>
             <span class="tc-chev tc-chev-right" aria-hidden="true"></span>
             <span id="tc-knob" class="tc-knob" aria-hidden="true"></span>
           </div>
-          <span class="tc-caption" aria-hidden="true">MOVE &middot; &#9650; JUMP &middot; &#9660; DASH</span>
+          <span class="tc-caption" aria-hidden="true">MOVE</span>
         </div>
-        <div class="tc-actions" role="group" aria-label="Combat actions">
-          <button id="tc-swap" class="tc-action tc-swap" type="button" aria-label="Swap equipped power">
+        <div class="tc-actions" role="group" aria-label="Action buttons">
+          <button id="tc-melee" class="tc-action tc-melee" type="button" aria-label="Attack">
             <span class="tc-action-ico" aria-hidden="true">
-              <svg viewBox="0 0 32 32"><path d="M25.5 11.5A10.5 10.5 0 0 0 7 9.8M6.5 20.5A10.5 10.5 0 0 0 25 22.2" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round"/><path d="m24.5 5.5.8 6.6-6.5.7M7.5 26.5l-.8-6.6 6.5-.7" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/><circle cx="16" cy="16" r="3.2" fill="currentColor"/></svg>
+              <svg viewBox="0 0 32 32"><path d="M27.5 4.5 28 9l-2 2-11.5 11.5-5-5L21 6l2.2-1.5h4.3Z" fill="currentColor"/><path d="m8.5 15.5 8 8M12 21l-3.6 3.6M8.4 24.6l-2 2" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round"/></svg>
             </span>
-            <span class="tc-action-label">SWAP</span>
+            <span class="tc-action-label">ATTACK</span>
           </button>
-          <button id="tc-melee" class="tc-action tc-melee" type="button" aria-label="Melee strike">
+          <button id="tc-power" class="tc-action tc-power" type="button" aria-label="Power attack, hold for heavy power">
             <span class="tc-action-ico" aria-hidden="true">
-              <svg viewBox="0 0 32 32"><path d="M6 26 22.5 9.5M20.5 5.5 26.5 11.5 24 14 18 8Z" fill="currentColor"/><path d="m10 22 5 5M8 24l-3 3M23 9l5 5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/></svg>
-            </span>
-            <span class="tc-action-label">STRIKE</span>
-          </button>
-          <button id="tc-power" class="tc-action tc-power" type="button" aria-label="Fire power, hold for heavy attack">
-            <span class="tc-action-ico" aria-hidden="true">
-              <svg viewBox="0 0 32 32"><path d="M18.5 3 8 17.5h7L12.5 29 24 13.5h-7L18.5 3Z" fill="currentColor"/><path d="M5 9.5 8.5 8M4 22l3.5 1M24 22l3.5 1.5M23.5 8.5 27 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" opacity=".7"/></svg>
+              <svg viewBox="0 0 32 32"><path d="M18.5 3 7 18h7.2L12.5 29 25 13h-7.4L18.5 3Z" fill="currentColor"/><path d="M4.5 10.5 7.5 9M3.5 21l3.5 1M26.5 23l2.5 1.5M24.5 8.5 27 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" opacity=".65"/></svg>
             </span>
             <span class="tc-action-label">POWER</span>
           </button>
+          <button id="tc-jump" class="tc-action tc-jump" type="button" aria-label="Jump">
+            <span class="tc-action-ico" aria-hidden="true">
+              <svg viewBox="0 0 32 32"><path d="M16 4.5 25 14h-5.2v9H12.2v-9H7L16 4.5Z" fill="currentColor"/><path d="M6 27.5h20" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></svg>
+            </span>
+            <span class="tc-action-label">JUMP</span>
+          </button>
+          <button id="tc-sprint" class="tc-action tc-sprint" type="button" aria-label="Sprint">
+            <span class="tc-action-ico" aria-hidden="true">
+              <svg viewBox="0 0 32 32"><path d="m8 6.5 8.5 9.5L8 25.5M17 6.5l8.5 9.5-8.5 9.5" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M3.5 11.5H5M3.5 20.5H5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" opacity=".65"/></svg>
+            </span>
+            <span class="tc-action-label">SPRINT</span>
+          </button>
         </div>
+        <button id="tc-swap" class="tc-swap" type="button" aria-label="Swap equipped power">
+          <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M25.5 11.5A10.5 10.5 0 0 0 7 9.8M6.5 20.5A10.5 10.5 0 0 0 25 22.2" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/><path d="m24.5 5.5.8 6.6-6.5.7M7.5 26.5l-.8-6.6 6.5-.7" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><circle cx="16" cy="16" r="3.2" fill="currentColor"/></svg>
+          <span>SWAP</span>
+        </button>
+      </div>
+
+      <!-- Landscape-first hint for touch phones held upright. -->
+      <div id="rotate-hint" aria-hidden="true">
+        <svg viewBox="0 0 48 48" aria-hidden="true"><rect x="14" y="6" width="20" height="36" rx="4" fill="none" stroke="currentColor" stroke-width="2.6"/><path d="M20 38h8" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/><path d="M8 24a16 16 0 0 1 4.2-10.8M40 24a16 16 0 0 1-4.2 10.8" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/><path d="M12.2 8.5v5.2h5.2M35.8 39.5v-5.2h-5.4" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <b>ROTATE YOUR DEVICE</b>
+        <span>Play in landscape for full-size hero controls</span>
       </div>
 
       <div id="play-overlay">
@@ -227,7 +242,7 @@
           </div>
           <button id="play-btn" type="button">PLAY</button>
           <p class="hint">A / D move &middot; W / Space jump &middot; L / Shift dash &middot; J / Click attack &middot; K / Right-click special &middot; P shop</p>
-          <p class="hint hint-touch">Left stick moves, up jumps, down dashes &middot; right buttons strike, fire power and swap gear &middot; pause opens the shop</p>
+          <p class="hint hint-touch">Left stick moves &middot; JUMP, SPRINT, ATTACK and POWER buttons on the right &middot; SWAP cycles gear &middot; pause opens the shop</p>
         </div>
       </div>
 

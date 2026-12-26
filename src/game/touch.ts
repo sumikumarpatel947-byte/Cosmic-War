@@ -1,10 +1,12 @@
 export type TouchMode = 'auto' | 'on' | 'off';
 
-type ActionName = 'melee' | 'power' | 'swap';
+type ActionName = 'melee' | 'power' | 'jump' | 'sprint' | 'swap';
 
 /**
- * Shared input snapshot read by PlayScene. Move/jump/dash/power are held
- * states; melee and swap are edge queues consumed once per press.
+ * Shared input snapshot read by PlayScene.
+ *  - left/right come ONLY from the left-thumb movement joystick.
+ *  - jump/special/attack/dash are held states driven by their own buttons.
+ *  - melee and swap also queue an edge on press so a quick tap always lands.
  */
 export const touch = {
   left: false,
@@ -23,6 +25,16 @@ const queues = {
 const MODE_KEY = 'shcw-touch-mode-v1';
 const PAD_SELECTOR = '#tc-pad';
 const KNOB_SELECTOR = '#tc-knob';
+/** Horizontal travel threshold (fraction of stick radius). */
+const STICK_DEADZONE = 0.22;
+
+const ACTION_SELECTORS: Record<ActionName, string> = {
+  melee: '#tc-melee',
+  power: '#tc-power',
+  jump: '#tc-jump',
+  sprint: '#tc-sprint',
+  swap: '#tc-swap',
+};
 
 let rootEl: HTMLElement | null = null;
 let padEl: HTMLElement | null = null;
@@ -35,11 +47,15 @@ const pointerActions = new Map<number, ActionName>();
 const actionPointers: Record<ActionName, Set<number>> = {
   melee: new Set<number>(),
   power: new Set<number>(),
+  jump: new Set<number>(),
+  sprint: new Set<number>(),
   swap: new Set<number>(),
 };
-let buttons: Record<ActionName, HTMLButtonElement | null> = {
+const buttons: Record<ActionName, HTMLButtonElement | null> = {
   melee: null,
   power: null,
+  jump: null,
+  sprint: null,
   swap: null,
 };
 
@@ -136,8 +152,6 @@ function clearPadState(): void {
   padPointerId = null;
   touch.left = false;
   touch.right = false;
-  touch.jump = false;
-  touch.dash = false;
   if (padEl) {
     padEl.classList.remove('active', 'dir-left', 'dir-right', 'dir-up', 'dir-down');
   }
@@ -146,24 +160,20 @@ function clearPadState(): void {
   }
 }
 
-function applyPadAxis(nx: number, ny: number): void {
-  // nx/ny are clamped knob offsets in [-1, 1]; a generous deadzone keeps
-  // the 4-way pad from firing on tiny thumb wobble.
-  const dead = 0.3;
-  const left = nx < -dead;
-  const right = nx > dead;
-  const jump = ny < -dead;
-  const dash = ny > dead;
+/**
+ * The joystick is movement-only: horizontal offset drives left/right and the
+ * knob follows the thumb in 2D for visual feedback. Vertical drag never
+ * triggers jump or dash from the stick.
+ */
+function applyPadAxis(nx: number): void {
+  const left = nx < -STICK_DEADZONE;
+  const right = nx > STICK_DEADZONE;
   touch.left = left;
   touch.right = right;
-  touch.jump = jump;
-  touch.dash = dash;
   if (padEl) {
-    padEl.classList.toggle('active', nx !== 0 || ny !== 0);
+    padEl.classList.toggle('active', padPointerId !== null);
     padEl.classList.toggle('dir-left', left);
     padEl.classList.toggle('dir-right', right);
-    padEl.classList.toggle('dir-up', jump);
-    padEl.classList.toggle('dir-down', dash);
   }
 }
 
@@ -173,13 +183,13 @@ function updatePadFromPointer(e: PointerEvent): void {
   if (rect.width <= 0 || rect.height <= 0) return;
   const cx = rect.left + rect.width / 2;
   const cy = rect.top + rect.height / 2;
-  const travel = Math.max(1, Math.min(rect.width, rect.height) * 0.36);
+  const travel = Math.max(1, Math.min(rect.width, rect.height) * 0.35);
   const rawX = (e.clientX - cx) / travel;
   const rawY = (e.clientY - cy) / travel;
   const len = Math.hypot(rawX, rawY);
   const nx = len > 1 ? rawX / len : rawX;
   const ny = len > 1 ? rawY / len : rawY;
-  applyPadAxis(nx, ny);
+  applyPadAxis(nx);
   if (knobEl) {
     knobEl.style.transform = `translate(calc(-50% + ${(nx * travel).toFixed(1)}px), calc(-50% + ${(ny * travel).toFixed(1)}px))`;
   }
@@ -188,6 +198,7 @@ function updatePadFromPointer(e: PointerEvent): void {
 function padPointerDown(e: PointerEvent): void {
   if (!padEl) return;
   if (padPointerId !== null) return;
+  if (e.pointerType === 'mouse' && e.button !== 0) return;
   e.preventDefault();
   e.stopPropagation();
   padPointerId = e.pointerId;
@@ -210,14 +221,12 @@ function releasePadPointer(pointerId: number): void {
   clearPadState();
 }
 
-function actionForPointer(pointerId: number): ActionName | undefined {
-  return pointerActions.get(pointerId);
-}
-
 function syncActionState(action: ActionName): void {
   const held = actionPointers[action].size > 0;
   if (action === 'melee') touch.attack = held;
   else if (action === 'power') touch.special = held;
+  else if (action === 'jump') touch.jump = held;
+  else if (action === 'sprint') touch.dash = held;
   buttons[action]?.classList.toggle('active', held);
 }
 
@@ -238,7 +247,7 @@ function releasePointer(pointerId: number): void {
   if (pointerId === padPointerId) {
     clearPadState();
   }
-  const action = actionForPointer(pointerId);
+  const action = pointerActions.get(pointerId);
   if (!action) return;
   pointerActions.delete(pointerId);
   actionPointers[action].delete(pointerId);
@@ -253,21 +262,19 @@ export function resetTouch(): void {
   clearPadState();
   for (const id of [...pointerActions.keys()]) {
     const action = pointerActions.get(id);
-    if (action) {
-      actionPointers[action].delete(id);
-      buttons[action]?.classList.remove('pressed', 'active');
-    }
+    if (action) actionPointers[action].delete(id);
   }
   pointerActions.clear();
-  actionPointers.melee.clear();
-  actionPointers.power.clear();
-  actionPointers.swap.clear();
+  (Object.keys(actionPointers) as ActionName[]).forEach((action) => {
+    actionPointers[action].clear();
+    buttons[action]?.classList.remove('pressed', 'active');
+  });
   touch.attack = false;
   touch.special = false;
-  touch.left = false;
-  touch.right = false;
   touch.jump = false;
   touch.dash = false;
+  touch.left = false;
+  touch.right = false;
   queues.melee = 0;
   queues.swap = 0;
 }
@@ -301,23 +308,25 @@ function bindActionButton(action: ActionName): void {
   btn.addEventListener('click', (e) => {
     if (e.detail !== 0) return;
     e.preventDefault();
-    if (action === 'melee') queues.melee = Math.min(2, queues.melee + 1);
-    else if (action === 'swap') queues.swap = Math.min(2, queues.swap + 1);
-    else {
-      // Keyboard power tap: mirror the pad's tap-vs-hold semantics with a
-      // short press window. Held pointer presses are handled above.
-      touch.special = true;
-      window.setTimeout(() => {
-        if (actionPointers.power.size === 0 && pointerActionsHasAction('power') === false) {
-          touch.special = false;
-        }
-      }, 80);
+    if (action === 'melee') {
+      queues.melee = Math.min(2, queues.melee + 1);
+      return;
     }
+    if (action === 'swap') {
+      queues.swap = Math.min(2, queues.swap + 1);
+      return;
+    }
+    // Keyboard taps mirror a short physical press for held actions.
+    const setHeld = (on: boolean): void => {
+      if (on && actionPointers[action].size > 0) return;
+      if (action === 'power') touch.special = on;
+      else if (action === 'jump') touch.jump = on;
+      else if (action === 'sprint') touch.dash = on;
+      btn.classList.toggle('active', on);
+    };
+    setHeld(true);
+    window.setTimeout(() => setHeld(false), 100);
   });
-}
-
-function pointerActionsHasAction(action: ActionName): boolean {
-  return actionPointers[action].size > 0;
 }
 
 function onWindowPointerRelease(e: PointerEvent): void {
@@ -349,14 +358,13 @@ export function initTouchControls(exposeDebug = false): void {
   padEl = rootEl?.querySelector<HTMLElement>(PAD_SELECTOR) ?? null;
   knobEl = rootEl?.querySelector<HTMLElement>(KNOB_SELECTOR) ?? null;
   toggleEl = document.getElementById('touch-toggle') as HTMLButtonElement | null;
-  buttons = {
-    melee: rootEl?.querySelector<HTMLButtonElement>('#tc-melee') ?? null,
-    power: rootEl?.querySelector<HTMLButtonElement>('#tc-power') ?? null,
-    swap: rootEl?.querySelector<HTMLButtonElement>('#tc-swap') ?? null,
-  };
+  (Object.keys(ACTION_SELECTORS) as ActionName[]).forEach((action) => {
+    buttons[action] =
+      rootEl?.querySelector<HTMLButtonElement>(ACTION_SELECTORS[action]) ?? null;
+  });
 
   bindPad();
-  (Object.keys(buttons) as ActionName[]).forEach(bindActionButton);
+  (Object.keys(ACTION_SELECTORS) as ActionName[]).forEach(bindActionButton);
   rootEl?.addEventListener('contextmenu', (e) => e.preventDefault());
 
   toggleEl?.addEventListener('click', () => {

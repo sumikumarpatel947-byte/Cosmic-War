@@ -3490,14 +3490,30 @@ export class PlayScene extends Phaser.Scene {
     this.sparksHit.explode(8, e.x, my);
   }
 
+  /**
+   * Mobile framing multiplier. Phones run the 1280x720 stage inside a much
+   * smaller FIT canvas, which makes the hero read tiny; touch mode pulls the
+   * camera in so the stick hero and nearby terrain stay legible. Desktop KBM
+   * keeps the original 1.0 framing.
+   */
+  private baseCameraZoom(): number {
+    if (!document.documentElement.classList.contains('touch-on')) return 1;
+    const minDim = Math.min(window.innerWidth || 1280, window.innerHeight || 720);
+    if (minDim <= 480) return 1.4;
+    if (minDim <= 820) return 1.2;
+    return 1.06;
+  }
+
   private setupCamera(): void {
     const cam = this.cameras.main;
     cam.setBounds(0, 0, ARENA_W, WORLD_H);
     cam.startFollow(this.player, false, 0.12, 0.12);
     cam.setDeadzone(210, 100);
     cam.setFollowOffset(0, 32);
-    cam.setZoom(1);
-    this.zoomTarget = 1;
+    const base = this.baseCameraZoom();
+    cam.setZoom(base);
+    this.zoomTarget = base;
+    this.fitBackdropToZoom(base);
   }
 
   /**
@@ -3515,6 +3531,7 @@ export class PlayScene extends Phaser.Scene {
       return;
     }
     const p = this.player;
+    const base = this.baseCameraZoom();
     let brawl = false;
     let bossAlive = false;
     for (const e of this.waves.enemies) {
@@ -3528,12 +3545,16 @@ export class PlayScene extends Phaser.Scene {
     const arena = this.plan?.bossArena ?? null;
     const inArena =
       !!arena && p.x >= arena.x0 - 90 && p.x <= arena.x1 + 90;
-    let target = 1;
-    if (inArena && bossAlive) target = 0.9;
-    else if (inArena) target = 0.94;
-    else if (brawl) target = 1.2;
+    let target = base;
+    if (inArena && bossAlive) target = 0.9 * base;
+    else if (inArena) target = 0.94 * base;
+    else if (brawl) target = 1.2 * base;
     this.zoomTarget = target;
-    const finalTarget = Phaser.Math.Clamp(this.zoomTarget + this.zoomKick, 0.84, 1.3);
+    const finalTarget = Phaser.Math.Clamp(
+      this.zoomTarget + this.zoomKick * base,
+      0.84 * base,
+      1.3 * base,
+    );
     const rate = finalTarget > cam.zoom ? 6 : 3.4;
     const k = 1 - Math.exp(-dtSec * rate);
     const nz = Phaser.Math.Linear(cam.zoom, finalTarget, k);
@@ -3667,12 +3688,14 @@ export class PlayScene extends Phaser.Scene {
 
   /** Restores camera zoom/shake state after a mini-boss phase punch or reset. */
   private resetCameraFx(): void {
+    const base = this.baseCameraZoom();
     this.zoomKick = 0;
-    this.zoomTarget = 1;
+    this.zoomTarget = base;
     this.zoomLockT = 0;
     if (!this.cameras?.main) return;
     this.tweens.killTweensOf(this.cameras.main);
-    this.cameras.main.setZoom(1);
+    this.cameras.main.setZoom(base);
+    this.fitBackdropToZoom(base);
   }
 
   private resetForLevel(level: number): void {
@@ -4935,7 +4958,7 @@ export class PlayScene extends Phaser.Scene {
       this.prevJump = this.isJumpHeld();
       this.prevDash = this.isDashHeld();
       this.prevVy = 0;
-      this.zoomTarget = 1;
+      this.zoomTarget = this.baseCameraZoom();
       this.zoomKick = 0;
       this.syncPhysicsPause();
       this.updateHpHud();
@@ -5738,7 +5761,11 @@ export class PlayScene extends Phaser.Scene {
     this.prevJump = jumpDown;
     this.prevDash = dashDown;
 
-    if (this.justDown(this.kJ) || consumeTouchMelee()) this.pendingAttack = true;
+    // Touch attack is hold-to-combo: the queue lands an instant first swing
+    // and the held flag keeps the combo chaining until the button is released.
+    if (this.justDown(this.kJ) || consumeTouchMelee() || touch.attack) {
+      this.pendingAttack = true;
+    }
     if (consumeTouchSwap()) this.cycleEquippedPower();
     const attackPressed = this.pendingAttack;
     this.pendingAttack = false;
