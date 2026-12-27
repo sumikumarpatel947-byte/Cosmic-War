@@ -54,6 +54,27 @@
         </span>
       </div>
 
+      <div id="weapon-hud" class="hidden" aria-live="polite">
+        <span class="weapon-ico" id="weapon-ico" aria-hidden="true"></span>
+        <span class="weapon-copy">
+          <span id="weapon-name">KATANA</span>
+          <span id="weapon-pips">16 HITS</span>
+        </span>
+      </div>
+
+      <div id="chaos-hud" class="hidden" aria-live="polite">
+        <span id="chaos-rank" data-rank="D" title="Style rank">D</span>
+        <span class="chaos-copy">
+          <span class="chaos-top">
+            <span id="chaos-twist">TWIST</span>
+            <span id="chaos-style">STYLE 0</span>
+          </span>
+          <span class="fever-track" aria-hidden="true"><span id="fever-fill"></span></span>
+          <span id="chaos-obj">OBJECTIVE</span>
+          <span id="chaos-event" class="hidden"></span>
+        </span>
+      </div>
+
       <div id="onboard-prompt" class="hidden" aria-live="polite">
         <span class="op-key">A</span><span class="op-key">D</span> move
         <span class="op-sep">&middot;</span>
@@ -108,6 +129,8 @@
 
         <main class="lc-main">
           <h2 id="lc-title" class="lc-title">LEVEL CLEARED &middot; COINS EARNED: 0</h2>
+          <div id="lc-summary" class="lc-summary" aria-live="polite"></div>
+          <div id="lc-mods" class="lc-mods" role="group" aria-label="Pick one run modifier for this run"></div>
           <section class="lc-row" aria-label="Powers and gear">
             <div id="lc-cards" class="lc-cards"></div>
             <button id="lc-reward-ad" class="lc-ad" type="button" aria-label="Watch a rewarded ad for 30 bonus coins">
@@ -122,7 +145,7 @@
           </section>
           <div id="lc-notice" class="lc-notice hidden" role="status" aria-live="polite"></div>
           <button id="lc-next" class="lc-next" type="button">
-            <span>NEXT LEVEL</span><span class="lc-next-arrow" aria-hidden="true">&#9654;</span>
+            <span class="lc-next-copy"><span>NEXT LEVEL</span><small id="lc-next-sub" class="lc-next-sub"></small></span><span class="lc-next-arrow" aria-hidden="true">&#9654;</span>
           </button>
         </main>
       </div>

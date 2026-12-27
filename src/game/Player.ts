@@ -1,6 +1,12 @@
 import Phaser from 'phaser';
 import { sound } from './sound';
 import type { PowerId } from './powers';
+import {
+  WEAPON_BY_ID,
+  type WeaponId,
+  type WeaponSwing,
+  type WeaponDef,
+} from './weapons';
 
 const SPEED = 340;
 const WALK_OUT_SPEED = 250;
@@ -16,13 +22,7 @@ const HURT_KNOCKBACK = 420;
 const GROUND_ACCEL = 14;
 const AIR_ACCEL = 8;
 
-interface Swing {
-  startup: number;
-  active: number;
-  recover: number;
-  dmg: number;
-  lunge: number;
-}
+type Swing = WeaponSwing;
 
 export interface AssistTarget {
   x: number;
@@ -30,10 +30,11 @@ export interface AssistTarget {
   dead: boolean;
 }
 
+/** Unarmed baseline combo (light / light / heavy finisher). */
 const SWINGS: Swing[] = [
-  { startup: 0.06, active: 0.12, recover: 0.14, dmg: 8, lunge: 260 },
-  { startup: 0.06, active: 0.12, recover: 0.14, dmg: 9, lunge: 285 },
-  { startup: 0.13, active: 0.16, recover: 0.32, dmg: 18, lunge: 430 },
+  { startup: 0.06, active: 0.12, recover: 0.14, dmg: 8, lunge: 260, heavy: false, strike: 'slash', range: 85 },
+  { startup: 0.06, active: 0.12, recover: 0.14, dmg: 9, lunge: 285, heavy: false, strike: 'slash', range: 85 },
+  { startup: 0.13, active: 0.16, recover: 0.32, dmg: 18, lunge: 430, heavy: true, strike: 'slash', range: 85 },
 ];
 
 export class Player extends Phaser.Physics.Arcade.Sprite {
@@ -53,10 +54,41 @@ export class Player extends Phaser.Physics.Arcade.Sprite {
   attacking = false;
   powerId: PowerId = 'web';
   shieldT = 0;
+  /** Remaining blocks before the Aegis shatters (0 = legacy/unlimited). */
+  shieldHits = 0;
+  /** Incoming damage multiplier from Chaos twists (Glass Cannon). */
+  dmgTakenMult = 1;
+  /** Temporary damage reduction (Armor-Mech chest beam). */
+  drT = 0;
+  drMul = 1;
+  /** Brief super-armor window (Cosmic Fist ultimate charge). */
+  superArmorT = 0;
+  /** Air jumps granted by the Double Jump twist. */
+  maxAirJumps = 0;
+  airJumpsLeft = 0;
+  /** Scene-driven attack speed multiplier (Overdrive / Berserk Melee). */
+  attackSpeedMul = 1;
+  /** Relic weapon currently wielded + durability. */
+  weaponId: WeaponId | null = null;
+  weaponHits = 0;
+  weaponLife = 0;
+  weaponInfinite = false;
+  /** Bumps whenever the equipped weapon changes (equip, swap, break). */
+  weaponSerial = 0;
+  /** Lance charge progress 0..0.6s (read by the scene for FX). */
+  weaponCharge = 0;
   /** Increments each time a dash starts, so the scene can spawn afterimages. */
   dashId = 0;
   /** Fired when the Sovereign shield negates a hit (for refraction FX). */
-  onShieldBlock?: () => void;
+  onShieldBlock?: (remaining: number) => void;
+  /** Fired when damage would kill: return true to consume a Second Wind save. */
+  onLethal?: () => boolean;
+  /** Fired after HP actually drops from a hit (scene hooks: Fever/Chaos Director). */
+  onDamaged?: (taken: number, srcX: number) => void;
+  /** Counts damaging hits actually taken this level (objectives / summaries). */
+  hurtCount = 0;
+
+  private chargeHold = false;
 
   private facing = 1;
   private dashTime = 0;
@@ -135,15 +167,50 @@ export class Player extends Phaser.Physics.Arcade.Sprite {
     if (this.isInvulnerable() || this.hp <= 0) return;
     if (this.shieldT > 0) {
       sound.clang();
-      this.onShieldBlock?.();
+      if (this.shieldHits > 1) {
+        this.shieldHits--;
+        this.onShieldBlock?.(this.shieldHits);
+      } else if (this.shieldHits === 1) {
+        this.shieldHits = 0;
+        this.shieldT = 0;
+        this.onShieldBlock?.(0);
+      } else {
+        // Legacy / externally-set shield without a charge count: hold.
+        this.onShieldBlock?.(0);
+      }
       return;
     }
-    this.hp = Math.max(0, this.hp - Math.max(0, dmg));
+    const taken = Math.max(
+      1,
+      Math.round(dmg * this.dmgTakenMult * (this.drT > 0 ? this.drMul : 1)),
+    );
+    this.hp = Math.max(0, this.hp - taken);
+    this.hurtCount++;
+    this.onDamaged?.(taken, srcX);
+    if (this.hp <= 0 && this.onLethal?.()) {
+      // Second Wind: survive at the restored HP with mercy frames + a beat of armor.
+      this.hp = Math.max(1, Math.round(this.maxHp * 0.35));
+      this.hurtT = 0;
+      this.graceT = 1.3;
+      this.superArmorT = 0.7;
+      this.flashT = 0.2;
+      this.setAlpha(1);
+      this.clearTint();
+      return;
+    }
+    if (this.superArmorT > 0 && this.hp > 0) {
+      // Super armor: take the hit, keep swinging without stagger/knockback.
+      this.flashT = 0.12;
+      this.setTintFill(0xffffff);
+      sound.hurt();
+      return;
+    }
     this.hurtT = HURT_TIME;
     this.flashT = 0.18;
     this.setTintFill(0xff4d4d);
     this.attackIndex = -1;
     this.attackQueued = false;
+    this.chargeHold = false;
     this.attackActive = false;
     this.attacking = false;
     this.assistTarget = null;
@@ -165,6 +232,22 @@ export class Player extends Phaser.Physics.Arcade.Sprite {
     this.coyote = 0;
     this.jumpBuffer = 0;
     this.shieldT = 0;
+    this.shieldHits = 0;
+    this.dmgTakenMult = 1;
+    this.drT = 0;
+    this.drMul = 1;
+    this.superArmorT = 0;
+    this.maxAirJumps = 0;
+    this.airJumpsLeft = 0;
+    this.hurtCount = 0;
+    this.attackSpeedMul = 1;
+    this.weaponId = null;
+    this.weaponHits = 0;
+    this.weaponLife = 0;
+    this.weaponInfinite = false;
+    this.weaponCharge = 0;
+    this.chargeHold = false;
+    this.weaponSerial++;
     this.attackIndex = -1;
     this.attackElapsed = 0;
     this.attackQueued = false;
@@ -188,6 +271,65 @@ export class Player extends Phaser.Physics.Arcade.Sprite {
 
   private swingTotal(s: Swing): number {
     return s.startup + s.active + s.recover;
+  }
+
+  /* ---------------- Relic weapon runtime ---------------- */
+
+  get weaponDef(): WeaponDef | null {
+    return this.weaponId ? WEAPON_BY_ID[this.weaponId] : null;
+  }
+
+  get currentSwings(): Swing[] {
+    return this.weaponId ? WEAPON_BY_ID[this.weaponId].swings : SWINGS;
+  }
+
+  get currentSwing(): Swing | null {
+    if (this.attackIndex < 0) return null;
+    return this.currentSwings[this.attackIndex] ?? null;
+  }
+
+  /** Mid-air jump granted by the Double Jump twist. */
+  airJump(): boolean {
+    if (this.airJumpsLeft <= 0 || this.hurtT > 0) return false;
+    this.airJumpsLeft--;
+    this.attackIndex = -1;
+    this.attackQueued = false;
+    this.attacking = false;
+    this.attackActive = false;
+    this.chargeHold = false;
+    this.setVelocityY(-820);
+    sound.jump();
+    return true;
+  }
+
+  equipWeapon(id: WeaponId): void {
+    const def = WEAPON_BY_ID[id];
+    this.weaponId = id;
+    this.weaponHits = def.maxHits;
+    this.weaponLife = def.life;
+    this.weaponCharge = 0;
+    this.chargeHold = false;
+    this.attackIndex = -1;
+    this.attackElapsed = 0;
+    this.attackQueued = false;
+    this.attacking = false;
+    this.attackActive = false;
+    this.weaponSerial++;
+  }
+
+  clearWeapon(): void {
+    if (!this.weaponId) return;
+    this.weaponId = null;
+    this.weaponHits = 0;
+    this.weaponLife = 0;
+    this.weaponCharge = 0;
+    this.chargeHold = false;
+    this.weaponSerial++;
+  }
+
+  /** Called when walking over a pickup while armed: old weapon pops out. */
+  private breakWeaponFxless(): void {
+    this.clearWeapon();
   }
 
   get assist(): AssistTarget | null {
@@ -227,7 +369,7 @@ export class Player extends Phaser.Physics.Arcade.Sprite {
   }
 
   get comboMul(): number {
-    return this.powerId === 'web' ? 0.78 : 1;
+    return (this.powerId === 'web' ? 0.78 : 1) * this.attackSpeedMul;
   }
 
   get facingDir(): number {
@@ -249,7 +391,8 @@ export class Player extends Phaser.Physics.Arcade.Sprite {
 
   debugInfo(): string {
     const swing = this.attackIndex >= 0 ? `atk${this.attackIndex + 1}` : 'none';
-    return `${this.currentAnim}|${swing}|vx${Math.round(
+    const wpn = this.weaponId ? ` wpn=${this.weaponId}:${this.weaponHits}` : '';
+    return `${this.currentAnim}|${swing}${wpn}|vx${Math.round(
       (this.body as Phaser.Physics.Arcade.Body).velocity.x,
     )}`;
   }
@@ -262,6 +405,7 @@ export class Player extends Phaser.Physics.Arcade.Sprite {
     dashPressed: boolean,
     attackPressed: boolean,
     enemies: AssistTarget[] = [],
+    attackHeld = false,
   ): void {
     const dt = Math.min(delta, 50) / 1000;
     this.curEnemies = enemies;
@@ -272,7 +416,16 @@ export class Player extends Phaser.Physics.Arcade.Sprite {
     this.coyote = grounded ? COYOTE_TIME : Math.max(0, this.coyote - dt);
     this.jumpBuffer = Math.max(0, this.jumpBuffer - dt);
     this.shieldT = Math.max(0, this.shieldT - dt);
+    if (this.shieldT <= 0) this.shieldHits = 0;
+    this.drT = Math.max(0, this.drT - dt);
+    this.superArmorT = Math.max(0, this.superArmorT - dt);
     this.graceT = Math.max(0, this.graceT - dt);
+    if (grounded) this.airJumpsLeft = this.maxAirJumps;
+    // Relic durability drains with time while the weapon is not swinging.
+    if (this.weaponId && !this.weaponInfinite && this.attackIndex < 0) {
+      this.weaponLife -= dt;
+      if (this.weaponLife <= 0) this.breakWeaponFxless();
+    }
 
     if (this.hurtT > 0) {
       this.hurtT -= dt;
@@ -301,10 +454,10 @@ export class Player extends Phaser.Physics.Arcade.Sprite {
     }
 
     if (jumpPressed) this.jumpBuffer = JUMP_BUFFER;
+    const swings = this.currentSwings;
+    const cur = this.attackIndex >= 0 ? swings[this.attackIndex] : null;
     const inRecovery =
-      this.attackIndex >= 0 &&
-      this.attackElapsed >
-        SWINGS[this.attackIndex].startup + SWINGS[this.attackIndex].active;
+      !!cur && this.attackElapsed > cur.startup + cur.active;
 
     if (this.attackIndex < 0 || inRecovery) {
       if (dashPressed && this.dashCooldown <= 0 && grounded && this.dashTime <= 0) {
@@ -335,37 +488,65 @@ export class Player extends Phaser.Physics.Arcade.Sprite {
       }
     }
 
-    if (attackPressed) {
-      if (this.attackIndex < 0) {
-        this.startSwing(0);
-      } else if (this.attackIndex < SWINGS.length - 1) {
-        this.attackQueued = true;
+    if (this.attackIndex < 0 && this.weaponId === 'lance') {
+      // Plasma Lance: holding ATTACK winds a charged piercing lunge.
+      if (this.chargeHold) {
+        if (attackHeld) {
+          this.weaponCharge = Math.min(0.6, this.weaponCharge + dt);
+        } else {
+          const charged = this.weaponCharge >= 0.35;
+          this.chargeHold = false;
+          this.weaponCharge = 0;
+          this.startSwing(charged ? 1 : 0);
+        }
+      } else if (attackPressed) {
+        this.chargeHold = true;
+        this.weaponCharge = 0;
       }
+    } else if (this.attackIndex < 0) {
+      this.chargeHold = false;
+      this.weaponCharge = 0;
+    }
+
+    if (
+      attackPressed &&
+      this.attackIndex < 0 &&
+      !(this.weaponId === 'lance' && this.chargeHold)
+    ) {
+      this.startSwing(0);
+    } else if (attackPressed && this.attackIndex >= 0) {
+      if (this.attackIndex < swings.length - 1) this.attackQueued = true;
     }
 
     if (this.attackIndex >= 0) {
-      const s = SWINGS[this.attackIndex];
+      const s = swings[this.attackIndex] ?? swings[swings.length - 1];
       this.attackElapsed += dt * this.comboMul;
       if (this.attackElapsed >= this.swingTotal(s)) {
-        if (this.attackQueued && this.attackIndex < SWINGS.length - 1) {
+        if (this.attackQueued && this.attackIndex < swings.length - 1) {
           this.startSwing(this.attackIndex + 1);
         } else {
           this.attackIndex = -1;
           this.attackQueued = false;
           this.attacking = false;
           this.assistTarget = null;
+          if (this.weaponId && (this.weaponHits <= 0 || this.weaponLife <= 0)) {
+            this.breakWeaponFxless();
+          }
         }
       }
     }
 
+    const activeSwings = this.currentSwings;
+    const curSwing =
+      this.attackIndex >= 0 ? activeSwings[this.attackIndex] : null;
     let attackLunge = false;
-    if (this.attackIndex >= 0) {
-      const s = SWINGS[this.attackIndex];
+    if (curSwing) {
+      const s = curSwing;
       const end = s.startup + s.active;
       attackLunge = this.attackElapsed <= end;
       this.attackActive = this.attackElapsed >= s.startup && attackLunge;
       this.attackDamage = Math.round(s.dmg * this.damageMult);
-      this.attackHeavy = this.attackIndex === SWINGS.length - 1;
+      this.attackHeavy = !!s.heavy;
     } else {
       this.attackActive = false;
     }
@@ -377,7 +558,7 @@ export class Player extends Phaser.Physics.Arcade.Sprite {
         this.setVelocityX(this.dashDir * SPEED * 0.8);
       }
     } else if (this.attackIndex >= 0) {
-      const s = SWINGS[this.attackIndex];
+      const s = curSwing ?? SWINGS[0];
       if (attackLunge) {
         let dir = this.attackDir;
         const t = this.assistTarget;

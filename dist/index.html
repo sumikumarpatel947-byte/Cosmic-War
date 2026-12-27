@@ -11,8 +11,8 @@
       href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2304060f'/%3E%3Ccircle cx='16' cy='16' r='9' fill='%23ffd34d' stroke='%238a5a08' stroke-width='2'/%3E%3Ctext x='16' y='21' font-size='13' font-weight='bold' text-anchor='middle' fill='%238a5a08' font-family='sans-serif'%3EC%3C/text%3E%3C/svg%3E"
     />
     <title>Stick Heroes: Cosmic War</title>
-    <script type="module" crossorigin src="./assets/index-BxPqpnlY.js"></script>
-    <link rel="stylesheet" crossorigin href="./assets/index-BH_BfJ2_.css">
+    <script type="module" crossorigin src="./assets/index-Be_pzFgI.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-BcivhEPt.css">
   </head>
   <body>
     <div id="app">
@@ -53,6 +53,27 @@
         <span class="power-copy">
           <span id="power-name">WEB-STRIKER</span>
           <span id="power-hint">K tap: web-line yank &middot; hold: triple spread</span>
+        </span>
+      </div>
+
+      <div id="weapon-hud" class="hidden" aria-live="polite">
+        <span class="weapon-ico" id="weapon-ico" aria-hidden="true"></span>
+        <span class="weapon-copy">
+          <span id="weapon-name">KATANA</span>
+          <span id="weapon-pips">16 HITS</span>
+        </span>
+      </div>
+
+      <div id="chaos-hud" class="hidden" aria-live="polite">
+        <span id="chaos-rank" data-rank="D" title="Style rank">D</span>
+        <span class="chaos-copy">
+          <span class="chaos-top">
+            <span id="chaos-twist">TWIST</span>
+            <span id="chaos-style">STYLE 0</span>
+          </span>
+          <span class="fever-track" aria-hidden="true"><span id="fever-fill"></span></span>
+          <span id="chaos-obj">OBJECTIVE</span>
+          <span id="chaos-event" class="hidden"></span>
         </span>
       </div>
 
@@ -110,6 +131,8 @@
 
         <main class="lc-main">
           <h2 id="lc-title" class="lc-title">LEVEL CLEARED &middot; COINS EARNED: 0</h2>
+          <div id="lc-summary" class="lc-summary" aria-live="polite"></div>
+          <div id="lc-mods" class="lc-mods" role="group" aria-label="Pick one run modifier for this run"></div>
           <section class="lc-row" aria-label="Powers and gear">
             <div id="lc-cards" class="lc-cards"></div>
             <button id="lc-reward-ad" class="lc-ad" type="button" aria-label="Watch a rewarded ad for 30 bonus coins">
@@ -124,7 +147,7 @@
           </section>
           <div id="lc-notice" class="lc-notice hidden" role="status" aria-live="polite"></div>
           <button id="lc-next" class="lc-next" type="button">
-            <span>NEXT LEVEL</span><span class="lc-next-arrow" aria-hidden="true">&#9654;</span>
+            <span class="lc-next-copy"><span>NEXT LEVEL</span><small id="lc-next-sub" class="lc-next-sub"></small></span><span class="lc-next-arrow" aria-hidden="true">&#9654;</span>
           </button>
         </main>
       </div>

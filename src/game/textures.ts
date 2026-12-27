@@ -1763,6 +1763,206 @@ function createPowerTextures(scene: Phaser.Scene): void {
   }
 }
 
+/** Procedural relic-weapon pickups / HUD icons. */
+export function createWeaponTextures(scene: Phaser.Scene): void {
+  const mk = (
+    key: string,
+    draw: (ctx: CanvasRenderingContext2D) => void,
+  ): void => {
+    if (scene.textures.exists(key)) return;
+    const [c, ctx] = makeCanvas(64, 64);
+    if (ctx) {
+      ctx.translate(32, 32);
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      draw(ctx);
+    }
+    scene.textures.addCanvas(key, c);
+  };
+
+  mk('wp-katana', (ctx) => {
+    const glow = ctx.createRadialGradient(0, 0, 4, 0, 0, 31);
+    glow.addColorStop(0, 'rgba(125, 249, 255, 0.55)');
+    glow.addColorStop(1, 'rgba(125, 249, 255, 0)');
+    ctx.fillStyle = glow;
+    ctx.fillRect(-32, -32, 64, 64);
+    // Blade: long curved steel with a cyan edge.
+    ctx.strokeStyle = '#0a2c3a';
+    ctx.lineWidth = 9;
+    ctx.beginPath();
+    ctx.moveTo(-16, 18);
+    ctx.quadraticCurveTo(8, 2, 24, -22);
+    ctx.stroke();
+    ctx.strokeStyle = '#bff8ff';
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.moveTo(-15, 17);
+    ctx.quadraticCurveTo(8, 1, 23, -23);
+    ctx.stroke();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.moveTo(-12, 13);
+    ctx.quadraticCurveTo(9, -2, 24, -24);
+    ctx.stroke();
+    // Guard.
+    ctx.fillStyle = '#ffd34d';
+    ctx.strokeStyle = '#7a4c08';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.ellipse(-14, 17, 9, 4, -0.72, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    // Wrap handle.
+    ctx.strokeStyle = '#25324d';
+    ctx.lineWidth = 6;
+    ctx.beginPath();
+    ctx.moveTo(-16, 20);
+    ctx.lineTo(-25, 28);
+    ctx.stroke();
+    ctx.strokeStyle = '#7df9ff';
+    ctx.lineWidth = 1.6;
+    for (let i = 0; i < 3; i++) {
+      ctx.beginPath();
+      ctx.moveTo(-18 - i * 3, 21 + i * 3);
+      ctx.lineTo(-15 - i * 3, 25 + i * 3);
+      ctx.stroke();
+    }
+  });
+
+  mk('wp-maul', (ctx) => {
+    const glow = ctx.createRadialGradient(0, 0, 4, 0, 0, 31);
+    glow.addColorStop(0, 'rgba(255, 138, 61, 0.55)');
+    glow.addColorStop(1, 'rgba(255, 138, 61, 0)');
+    ctx.fillStyle = glow;
+    ctx.fillRect(-32, -32, 64, 64);
+    // Handle.
+    ctx.strokeStyle = '#2a1a12';
+    ctx.lineWidth = 7;
+    ctx.beginPath();
+    ctx.moveTo(-22, 26);
+    ctx.lineTo(12, -8);
+    ctx.stroke();
+    ctx.strokeStyle = '#c98a55';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(-20, 24);
+    ctx.lineTo(10, -6);
+    ctx.stroke();
+    ctx.strokeStyle = '#ff8a3d';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(-6, 10);
+    ctx.lineTo(-1, 15);
+    ctx.stroke();
+    // Heavy maul head.
+    ctx.save();
+    ctx.translate(16, -14);
+    ctx.rotate(Math.PI / 4);
+    ctx.fillStyle = '#3a2a2e';
+    ctx.strokeStyle = '#ff8a3d';
+    ctx.lineWidth = 2.5;
+    rrect(ctx, -15, -11, 30, 22, 5);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#ffb347';
+    rrect(ctx, -15, -11, 7, 22, 3);
+    ctx.fill();
+    rrect(ctx, 8, -11, 7, 22, 3);
+    ctx.fill();
+    ctx.fillStyle = '#fff3c4';
+    ctx.fillRect(-3, -2.5, 6, 5);
+    ctx.restore();
+  });
+
+  mk('wp-lance', (ctx) => {
+    const glow = ctx.createRadialGradient(0, 0, 4, 0, 0, 31);
+    glow.addColorStop(0, 'rgba(255, 92, 225, 0.55)');
+    glow.addColorStop(1, 'rgba(255, 92, 225, 0)');
+    ctx.fillStyle = glow;
+    ctx.fillRect(-32, -32, 64, 64);
+    // Shaft.
+    ctx.strokeStyle = '#2a1038';
+    ctx.lineWidth = 7;
+    ctx.beginPath();
+    ctx.moveTo(-25, 27);
+    ctx.lineTo(16, -14);
+    ctx.stroke();
+    ctx.strokeStyle = '#ff5ce1';
+    ctx.lineWidth = 3.4;
+    ctx.beginPath();
+    ctx.moveTo(-24, 26);
+    ctx.lineTo(15, -13);
+    ctx.stroke();
+    ctx.strokeStyle = '#ffe6ff';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(-22, 24);
+    ctx.lineTo(-8, 10);
+    ctx.stroke();
+    // Plasma tip.
+    ctx.fillStyle = '#ffb8f4';
+    ctx.strokeStyle = '#8a1f7a';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(8, -20);
+    ctx.lineTo(26, -25);
+    ctx.lineTo(19, -7);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.moveTo(14, -19);
+    ctx.lineTo(23, -22);
+    ctx.lineTo(19, -13);
+    ctx.closePath();
+    ctx.fill();
+    // Energy rings.
+    ctx.strokeStyle = '#ff9ef0';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(1, 2, 6, 0, Math.PI * 2);
+    ctx.stroke();
+  });
+
+  mk('wp-chakram', (ctx) => {
+    const glow = ctx.createRadialGradient(0, 0, 4, 0, 0, 31);
+    glow.addColorStop(0, 'rgba(255, 225, 77, 0.6)');
+    glow.addColorStop(1, 'rgba(255, 225, 77, 0)');
+    ctx.fillStyle = glow;
+    ctx.fillRect(-32, -32, 64, 64);
+    // Four-bladed golden ring.
+    ctx.strokeStyle = '#ffe14d';
+    ctx.lineWidth = 7;
+    ctx.beginPath();
+    ctx.arc(0, 0, 15, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.strokeStyle = '#fff6c4';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(0, 0, 15, 0, Math.PI * 2);
+    ctx.stroke();
+    for (let i = 0; i < 4; i++) {
+      const a = (i * Math.PI) / 2 + Math.PI / 4;
+      ctx.fillStyle = '#ffb347';
+      ctx.strokeStyle = '#7a4c08';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(Math.cos(a - 0.34) * 18, Math.sin(a - 0.34) * 18);
+      ctx.lineTo(Math.cos(a) * 30, Math.sin(a) * 30);
+      ctx.lineTo(Math.cos(a + 0.34) * 18, Math.sin(a + 0.34) * 18);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
+    ctx.fillStyle = '#5eeaff';
+    ctx.beginPath();
+    ctx.arc(0, 0, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+  });
+}
+
 export interface EnemyTexCfg extends DrawStyle {
   scale: number;
   horns: boolean;

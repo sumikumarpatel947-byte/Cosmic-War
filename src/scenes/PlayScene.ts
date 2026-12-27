@@ -1,9 +1,36 @@
 import Phaser from 'phaser';
 import { Player } from '../game/Player';
-import { createGameTextures, createEnemyTextures } from '../game/textures';
+import {
+  createGameTextures,
+  createEnemyTextures,
+  createWeaponTextures,
+} from '../game/textures';
 import { Enemy, EnemyContext, EnemyKind, ENEMY_PAD_PX } from '../game/Enemy';
 import { Orb, Coin, TrialOrb, HealPickup } from '../game/Entities';
 import { PowerBolt, type BoltOpts } from '../game/Bolts';
+import { fxRing, fxFlash, fxLine, fxZap, fxArc, fxBurst, fxColumn } from '../game/fxKit';
+import {
+  WEAPON_BY_ID,
+  WeaponPickup,
+  randomWeaponId,
+  type WeaponId,
+  type WeaponDef,
+  type WeaponSwing,
+} from '../game/weapons';
+import {
+  ChaosDirector,
+  OVERDRIVE_TIME,
+  FEVER_MAX,
+  twistForLevel,
+  setPieceForLevel,
+  rankFor,
+  rankIndex,
+  type StyleRank,
+  type ChaosEventId,
+  type ChaosEventDef,
+  type DirectorHost,
+  type SetPieceDef,
+} from '../game/chaosDirector';
 import {
   ARENA_W,
   WORLD_H,
@@ -28,6 +55,13 @@ import { ensureThemeArt, type ThemeArtKeys } from '../game/themeArt';
 import {
   POWERS,
   POWER_BY_ID,
+  POWER_TUNING,
+  MODIFIERS,
+  MOD_BY_ID,
+  loadBests,
+  storeBests,
+  type ModId,
+  type RunBests,
   UPGRADES,
   UPGRADE_BY_ID,
   BASE_MAGNET_RADIUS,
@@ -154,27 +188,125 @@ function cssColor(color: number): string {
   return `#${(color >>> 0).toString(16).padStart(6, '0').slice(-6)}`;
 }
 
-const SPECIAL_CDS: Record<PowerId, { tap: number; hold: number }> = {
-  web: { tap: 0.9, hold: 2.4 },
-  mech: { tap: 0.7, hold: 4.5 },
-  storm: { tap: 1.4, hold: 6 },
-  sovereign: { tap: 0.9, hold: 9 },
-  fist: { tap: 1.8, hold: 15 },
-};
-
-const HOLD_TIME = 0.45;
 const START_X = 200;
 const START_Y = 600;
+const WORLD_GRAVITY = 1900;
 
-/** Contact-shadow and rim-light dimensions for every enemy archetype. */
 /** Short, icon-first HUD hints (one compact line per equipped power). */
 const POWER_HINTS: Record<PowerId, string> = {
-  web: 'K tap: web-line yank · hold: triple spread',
-  mech: 'K tap: repulsor bolt · hold: chest beam',
-  storm: 'K tap: shock hammer · hold: lightning slam',
-  sovereign: 'K tap: arcane bolt · hold: aegis shield',
-  fist: 'K tap: gauntlet blast · hold: ultimate',
+  web: 'K tap: web-line yank + slow · hold: triple root spread',
+  mech: 'K tap: repulsor bolt + knockback · hold: chest beam (+DR)',
+  storm: 'K tap: shock hammer + chain zap · hold: lightning slam',
+  sovereign: 'K tap: seeking orbs ×2 · hold: Aegis (3 blocks + pulse)',
+  fist: 'K tap: gauntlet blast · hold: COSMIC FIST (15s)',
 };
+
+/* ---------------- Mini objectives ---------------- */
+
+type ObjId = 'crates' | 'coins' | 'kills' | 'powerHits' | 'weaponKills' | 'sweeps';
+
+interface ObjDef {
+  id: ObjId;
+  label: string;
+  goal: number;
+  stat: 'crates' | 'coins' | 'kills' | 'powerHits' | 'weaponKills' | 'sweeps';
+}
+
+const OBJ_DEFS: Record<ObjId, ObjDef> = {
+  crates: { id: 'crates', label: 'Smash 2 supply crates', goal: 2, stat: 'crates' },
+  coins: { id: 'coins', label: 'Collect 12 coins', goal: 12, stat: 'coins' },
+  kills: { id: 'kills', label: 'Defeat 6 foes', goal: 6, stat: 'kills' },
+  powerHits: { id: 'powerHits', label: 'Land 4 power hits', goal: 4, stat: 'powerHits' },
+  weaponKills: { id: 'weaponKills', label: 'Defeat 2 foes with a relic weapon', goal: 2, stat: 'weaponKills' },
+  sweeps: { id: 'sweeps', label: 'Blast 2+ foes with one power', goal: 1, stat: 'sweeps' },
+};
+
+const OBJ_ORDER: ObjId[] = ['crates', 'coins', 'kills', 'powerHits', 'weaponKills', 'sweeps'];
+
+interface ObjRuntime {
+  def: ObjDef;
+  done: boolean;
+}
+
+interface StrikeRuntime {
+  x: number;
+  y: number;
+  r: number;
+  /** Seconds until the next impact. */
+  t: number;
+  delay: number;
+  /** For repeating zones (lingering static / fire): time between pulses and remaining life. */
+  every: number;
+  left: number;
+  dmg: number;
+  color: number;
+  kind: 'meteor' | 'static' | 'fire' | 'shard' | 'quake';
+  hitEnemies: boolean;
+  hitPlayer: boolean;
+  heavy: boolean;
+  life: number;
+}
+
+interface BeamRuntime {
+  kind: 'laser' | 'rail';
+  x: number;
+  y: number;
+  vx: number;
+  t: number;
+  w: number;
+  dmg: number;
+  tick: number;
+  color: number;
+  /** Sweep warning time before the beam goes live (rail siege). */
+  delay?: number;
+  /** Set once the initial warning tick was counted. */
+  live?: boolean;
+  /** Sweep bounds captured when the beam spawned. */
+  x0?: number;
+  x1?: number;
+}
+
+interface EvRun {
+  id: ChaosEventId;
+  def: ChaosEventDef;
+  t: number;
+  tick: number;
+  data: Record<string, number>;
+}
+
+/** Enemy-thrown relic projectile (chakram disc / katana crescent wave). */
+interface EnemyShot {
+  kind: 'disc' | 'crescent';
+  img: Phaser.GameObjects.Image;
+  owner: Enemy;
+  weaponId: WeaponId;
+  x: number;
+  y: number;
+  dir: number;
+  speed: number;
+  range: number;
+  travelled: number;
+  dmg: number;
+  heavy: boolean;
+  t: number;
+  pass: number;
+  lastHitId: number;
+  returning: boolean;
+  dead: boolean;
+}
+
+/** Runtime state for the per-level set-piece layered on the generated plan. */
+interface SetPieceRuntime {
+  def: SetPieceDef;
+  stage: number;
+  t: number;
+  timer: number;
+  x0: number;
+  x1: number;
+  tick: number;
+  done: boolean;
+  data: Record<string, number>;
+}
 
 const ENEMY_FX: Record<
   string,
@@ -274,11 +406,11 @@ export class PlayScene extends Phaser.Scene {
   private specPrev = false;
   private specHoldT = 0;
   private cds = { tap: 0, hold: 0 };
-  private beam: { t: number; tick: number; tickId: number; dir: number } | null = null;
+  private beam: { t: number; tick: number; tickId: number; dir: number; dmg?: number; echo?: number } | null = null;
   private beamImg: Phaser.GameObjects.Image | null = null;
   private beamTickSeq = 0;
-  private pendingSlam: { t: number; x: number } | null = null;
-  private slamTelegraph: Phaser.GameObjects.Arc | null = null;
+  private pendingSlam: { t: number; x: number; dmg?: number; echo?: number } | null = null;
+  private slamTelegraph: Phaser.GameObjects.Ellipse | null = null;
   private bubble: Phaser.GameObjects.Image | null = null;
   private aura: Phaser.GameObjects.Image | null = null;
   private lastAuraColor = -1;
@@ -431,6 +563,18 @@ export class PlayScene extends Phaser.Scene {
     sound.unlock();
     sound.ui();
     this.continueToNextLevel();
+  };
+  /** Level-clear modifier cards: one pick per cleared level (non-blocking). */
+  private onLcModsClick = (e: MouseEvent): void => {
+    const el = (e.target as HTMLElement | null)?.closest?.(
+      'button[data-mod]',
+    ) as HTMLButtonElement | null;
+    if (!el || el.disabled) return;
+    (document.activeElement as HTMLElement | null)?.blur?.();
+    const id = el.dataset.mod;
+    if (!id) return;
+    sound.unlock();
+    this.pickRunModifier(id as ModId);
   };
   private onRestartBtn = (): void => {
     (document.activeElement as HTMLElement | null)?.blur?.();
@@ -586,6 +730,78 @@ export class PlayScene extends Phaser.Scene {
   /** 1 → 0 after a Mech beam shot; drifts the hero back for recoil. */
   private beamRecoil = 0;
 
+  /* ---------------- Relic weapons, Chaos Director & roguelite runtime ---------------- */
+  private director!: ChaosDirector;
+  private directorHost!: DirectorHost;
+  private weaponPickups: WeaponPickup[] = [];
+  private enemyShots: EnemyShot[] = [];
+  private chaosStrikes: StrikeRuntime[] = [];
+  private chaosBeams: BeamRuntime[] = [];
+  private evRun: EvRun | null = null;
+  private fistWindup: {
+    t: number;
+    x: number;
+    dir: number;
+    radius: number;
+    dmg: number;
+    hold: boolean;
+  } | null = null;
+  private lastWeaponSerial = -1;
+  private lastWeaponId: WeaponId | null = null;
+  private lastFeverPct = -1;
+  private bests: RunBests = { bestScore: 0, bestStyle: 'D', bestLevel: 1, clears: 0 };
+  private objectives: ObjRuntime[] = [];
+  private objStats: Record<string, number> = {};
+  private setPiece: SetPieceRuntime | null = null;
+  private runMods: ModId[] = [];
+  private modOffered: ModId[] = [];
+  private modPicked: ModId | null = null;
+  private secondWindUsed = false;
+  private weaponKills = 0;
+  private killsThisLevel = 0;
+  private powerHitCount = 0;
+  private powerSweeps = 0;
+  private crateBreaks = 0;
+  private levelHurtStart = 0;
+  private lowGravEventT = 0;
+  private frenzyEventT = 0;
+  private iaiStormT = 0;
+  private summaryText = '';
+  private lastChaosText = '';
+  private lastChaosStyle = '';
+  private lastChaosObj = '';
+  private lastChaosEvent = '';
+  private lastWeaponHud = '';
+  private weaponHudEl!: HTMLElement | null;
+  private weaponNameEl!: HTMLElement | null;
+  private weaponPipsEl!: HTMLElement | null;
+  private weaponIcoEl!: HTMLElement | null;
+  private chaosHudEl!: HTMLElement | null;
+  private chaosRankEl!: HTMLElement | null;
+  private chaosTwistEl!: HTMLElement | null;
+  private chaosStyleEl!: HTMLElement | null;
+  private chaosObjEl!: HTMLElement | null;
+  private chaosEventEl!: HTMLElement | null;
+  private chaosFeverEl!: HTMLElement | null;
+  private lcSummaryEl!: HTMLElement | null;
+  private lcModsEl!: HTMLElement | null;
+  private lcNextSubEl!: HTMLElement | null;
+  private weaponPickupColliders = new Map<WeaponPickup, Phaser.Physics.Arcade.Collider>();
+  private weaponDealt = new WeakSet<Enemy>();
+  private weaponDropAcc = 0;
+  private maulRingSwing = -1;
+  private powerEcho: { t: number; id: PowerId; kind: 'tap' | 'hold' } | null = null;
+  private chaosFxG!: Phaser.GameObjects.Graphics;
+  private chaosAuraG!: Phaser.GameObjects.Graphics;
+  private echoCast = false;
+  private powerCastHits = 0;
+  private echoFactor = 1;
+  private bountyTarget: Enemy | null = null;
+  private supplyTarget: Enemy | null = null;
+  private twistBoss: Enemy | null = null;
+  private lastRankKey = '';
+  private odWasActive = false;
+
   constructor() {
     super('play');
   }
@@ -678,19 +894,56 @@ export class PlayScene extends Phaser.Scene {
     this.bgSeed = null;
     this.bgFitZoom = 1;
     this.levelTime = 0;
+    this.weaponPickups = [];
+    this.enemyShots = [];
+    this.chaosStrikes = [];
+    this.chaosBeams = [];
+    this.weaponPickupColliders.clear();
+    this.evRun = null;
+    this.fistWindup = null;
+    this.lastWeaponSerial = -1;
+    this.lastWeaponId = null;
+    this.lastFeverPct = -1;
+    this.objectives = [];
+    this.objStats = {};
+    this.setPiece = null;
+    this.modOffered = [];
+    this.modPicked = null;
+    this.secondWindUsed = false;
+    this.weaponKills = 0;
+    this.killsThisLevel = 0;
+    this.powerHitCount = 0;
+    this.powerSweeps = 0;
+    this.crateBreaks = 0;
+    this.levelHurtStart = 0;
+    this.lowGravEventT = 0;
+    this.frenzyEventT = 0;
+    this.summaryText = '';
+    this.lastChaosText = '';
+    this.lastChaosStyle = '';
+    this.lastChaosObj = '';
+    this.lastChaosEvent = '';
+    this.lastWeaponHud = '';
+    this.bests = loadBests();
+    this.director = new ChaosDirector(true);
+    this.directorHost = this.makeDirectorHost();
 
     // Load the save before building the first level so the persisted difficulty
     // controls hazard count (and later enemy stats) from the very first frame.
     this.save = loadSave();
+    this.runMods = [...(this.save.runMods ?? [])];
     this.coinCount = this.save.coins;
 
     createGameTextures(this);
     createEnemyTextures(this);
+    createWeaponTextures(this);
     this.fxGroup = this.add.group();
     this.buildLevel(1);
     this.buildElevator();
     this.buildPlayer();
-    this.player.onShieldBlock = () => this.onShieldBlocked();
+    this.player.onShieldBlock = (remaining) => this.onShieldBlocked(remaining);
+    this.player.onLethal = () => this.trySecondWind();
+    this.player.onDamaged = (taken) => this.onPlayerHurt(taken);
     // Grounded contact shadow + power-tinted rim light behind the hero.
     this.playerShadow = this.add
       .image(this.player.x, this.player.y + 46, 'soft-shadow')
@@ -763,6 +1016,20 @@ export class PlayScene extends Phaser.Scene {
     this.lcAdSubEl = document.getElementById('lc-ad-sub');
     this.lcNoticeEl = document.getElementById('lc-notice');
     this.lcNextEl = document.getElementById('lc-next') as HTMLButtonElement | null;
+    this.lcSummaryEl = document.getElementById('lc-summary');
+    this.lcModsEl = document.getElementById('lc-mods');
+    this.lcNextSubEl = document.getElementById('lc-next-sub');
+    this.weaponHudEl = document.getElementById('weapon-hud');
+    this.weaponNameEl = document.getElementById('weapon-name');
+    this.weaponPipsEl = document.getElementById('weapon-pips');
+    this.weaponIcoEl = document.getElementById('weapon-ico');
+    this.chaosHudEl = document.getElementById('chaos-hud');
+    this.chaosRankEl = document.getElementById('chaos-rank');
+    this.chaosTwistEl = document.getElementById('chaos-twist');
+    this.chaosStyleEl = document.getElementById('chaos-style');
+    this.chaosObjEl = document.getElementById('chaos-obj');
+    this.chaosEventEl = document.getElementById('chaos-event');
+    this.chaosFeverEl = document.getElementById('fever-fill');
     this.scoreEl = document.getElementById('score-count');
     this.hpFill = document.getElementById('hp-fill');
     this.hpTextEl = document.getElementById('hp-text');
@@ -797,6 +1064,7 @@ export class PlayScene extends Phaser.Scene {
     document
       .getElementById('lc-next')
       ?.addEventListener('click', this.onLcNext);
+    this.lcModsEl?.addEventListener('click', this.onLcModsClick);
     this.powersPanel?.addEventListener('click', this.onPpBackdrop);
     document
       .getElementById('retry-btn')
@@ -817,6 +1085,14 @@ export class PlayScene extends Phaser.Scene {
       .setBlendMode(Phaser.BlendModes.ADD)
       .setScale(4.5)
       .setAlpha(0.16);
+    // World-space overlays for Chaos events (telegraphs / active zones / auras).
+    this.chaosFxG = this.add.graphics().setDepth(3.4);
+    this.chaosAuraG = this.add
+      .graphics()
+      .setDepth(3.6)
+      .setBlendMode(Phaser.BlendModes.ADD);
+    this.chaosHudEl?.classList.add('hidden');
+    this.weaponHudEl?.classList.add('hidden');
 
     if (qaMode) this.setupQA();
 
@@ -853,6 +1129,7 @@ export class PlayScene extends Phaser.Scene {
     document
       .getElementById('lc-next')
       ?.removeEventListener('click', this.onLcNext);
+    this.lcModsEl?.removeEventListener('click', this.onLcModsClick);
     this.powersPanel?.removeEventListener('click', this.onPpBackdrop);
     document
       .getElementById('retry-btn')
@@ -1007,7 +1284,9 @@ export class PlayScene extends Phaser.Scene {
     this.player.hp = Math.min(this.player.hp, newMax);
     this.dmgMult = upgradeValue('damage', this.save.upgrades.damage);
     this.player.damageMult = this.dmgMult;
-    this.magnetRadius = upgradeValue('magnet', this.save.upgrades.magnet);
+    this.magnetRadius =
+      upgradeValue('magnet', this.save.upgrades.magnet) +
+      (this.runMods.includes('coinMagnet') ? 90 : 0);
     this.lastHpPct = -1;
     this.updateHpHud();
   }
@@ -1047,6 +1326,7 @@ export class PlayScene extends Phaser.Scene {
     this.syncPhysicsPause();
     this.resetInputState();
     this.syncDifficultyUI();
+    this.initLevelRuntime(1, false);
     // Drop-pod burst (0.6 s exit) + immediate control + opening vanguard wave
     // with crates already inside the first camera view.
     this.openPod();
@@ -2849,7 +3129,23 @@ export class PlayScene extends Phaser.Scene {
     this.dust.explode(10, cx, cy + 10);
     sound.crateBreak();
     this.cameras.main.shake(70, 0.0025);
+    this.crateBreaks++;
+    this.addObjStat('crates');
     const push = Math.sign(dir) || 1;
+    // Every second smashed crate pops out a relic weapon pickup for hero/foes.
+    this.weaponDropAcc++;
+    if (this.weaponDropAcc >= 2) {
+      this.weaponDropAcc = 0;
+      this.spawnWeaponPickup(
+        cx,
+        Math.min(cy - 8, this.groundTopAt(cx) - 40),
+        randomWeaponId(this.player.weaponId),
+        push * 80,
+        -300,
+        0.3,
+        0.9,
+      );
+    }
     if (crate.def.drop === 'heal') {
       this.spawnHealAt(cx, cy - 12, push * 60, -260);
       this.floatingText(cx, cy - 36, 'HEAL CACHE', '#8dffb8');
@@ -3270,6 +3566,10 @@ export class PlayScene extends Phaser.Scene {
       onChannelInterrupted: (_e, x, y) => this.onSummonerChannel('interrupted', x, y),
       onSummonComplete: (_e, x, y) => this.onSummonerChannel('complete', x, y),
       onStrikerDash: (e, endX) => this.onStrikerDash(e, endX),
+      onEnemyWeaponFx: (e, event, weaponId, dir) =>
+        this.onEnemyWeaponFx(e, event, weaponId, dir),
+      spawnEnemyShot: (kind, x, y, dir, owner, weaponId) =>
+        this.spawnEnemyShot(kind, x, y, dir, owner, weaponId),
     };
   }
 
@@ -3315,6 +3615,15 @@ export class PlayScene extends Phaser.Scene {
       `PHASE ${phase}`,
       phase >= 3 ? 'MINI-BOSS ENRAGED · ARENA SHOCKWAVES' : 'ARENA SHOCKWAVE UNLOCKED',
     );
+    // Boss weapon phase: from phase 2 the mini-boss arms itself with a relic.
+    if (phase >= 2 && !e.weaponId && e.canWieldWeapon()) {
+      const wid = randomWeaponId(this.player.weaponId);
+      e.giveWeapon(wid);
+      const wd = WEAPON_BY_ID[wid];
+      fxRing(this, this.fxGroup, e.x, e.y - 30, 16, 112, wd.color, 5, 380, 0.9);
+      fxFlash(this, this.fxGroup, e.x, e.y - 30, wd.color, 0.4, 1.8, 300, 0.8);
+      this.floatingText(e.x, e.y - 112, `${wd.name.toUpperCase()} PHASE`, wd.css);
+    }
     const ring = this.add
       .circle(e.x, e.y - 34, 30)
       .setStrokeStyle(6, phase >= 3 ? 0xff5c8a : 0xffd34d, 0.95)
@@ -3597,6 +3906,8 @@ export class PlayScene extends Phaser.Scene {
     this.saveDirty = false;
     this.saveFlushT = 0;
     sound.buy();
+    this.recordBests(cleared);
+    this.pickRunModifiers();
     this.updatePowerHud();
     this.updateHpHud();
 
@@ -3683,6 +3994,12 @@ export class PlayScene extends Phaser.Scene {
     this.waveGateG?.clear();
     this.gatePinned = false;
     this.gateHintEl?.classList.add('hidden');
+    this.clearEnemyShots();
+    this.clearWeaponPickups();
+    this.chaosStrikes = [];
+    this.chaosBeams = [];
+    this.evRun = null;
+    this.fistWindup = null;
     this.resetCameraFx();
   }
 
@@ -3761,6 +4078,7 @@ export class PlayScene extends Phaser.Scene {
     this.updatePowerHud();
     this.updateHpHud();
     this.updateBossBar();
+    this.initLevelRuntime(level, false);
     // Every level (re)opens with the drop-pod, vanguard wave and prompt.
     this.openPod();
     this.spawnVanguardWave(level, true);
@@ -3787,6 +4105,11 @@ export class PlayScene extends Phaser.Scene {
     this.lastHudName = '';
     this.lastHudHint = '';
     this.flushSave();
+    // Run-scoped modifiers end with the run; keep only persistent bests.
+    this.save.runMods = [];
+    this.runMods = [];
+    this.persistSave();
+    this.recordBests(0);
     this.resetInputState();
     this.syncPhysicsPause();
     this.syncDifficultyUI();
@@ -3874,36 +4197,62 @@ export class PlayScene extends Phaser.Scene {
     this.syncPhysicsPause();
   }
 
+  /** Twist multipliers applied to melee damage that already includes upgrades. */
+  private twistedMelee(dmg: number): number {
+    const mul = (this.director?.meleeMult ?? 1) * (this.director?.dealtMult ?? 1);
+    return Math.max(1, Math.round(dmg * mul));
+  }
+
   private resolveMelee(): void {
     const p = this.player;
+    const sw = p.currentSwing;
+    const wpn = p.weaponDef;
+    // Chakram throw is a projectile; it never lands a melee hitbox.
+    if (wpn && sw?.strike === 'throw') return;
+    const slam = sw?.strike === 'slam';
+    const reach = (sw?.range ?? 85) + (slam ? 0 : 0);
+    const dir = p.attackDir;
+    const hitDmg = this.twistedMelee(p.attackDamage);
+    const inFrontOrRadial = (dx: number): boolean =>
+      slam || dx === 0 || Math.sign(dx) === dir || Math.abs(dx) < 26;
+
+    if (wpn && sw?.ring && this.maulRingSwing !== p.swingId) {
+      this.maulRingSwing = p.swingId;
+      this.spawnWeaponRing(p.x, sw.ringRadius ?? 110, this.meleeDamage(sw.ring), dir);
+    }
+
     for (const e of [...this.waves.enemies]) {
       if (e.dead || e.lastSwing === p.swingId) continue;
       const dx = e.x - p.x;
       const adx = Math.abs(dx);
-      const inFront =
-        dx === 0 || Math.sign(dx) === p.attackDir || adx < 26;
-      if (!inFront) continue;
-      if (adx > 85 + e.halfWidth || Math.abs(e.y - p.y) > 160) continue;
+      if (!inFrontOrRadial(dx)) continue;
+      if (adx > reach + e.halfWidth || Math.abs(e.y - p.y) > 160) continue;
 
       const res = e.takeHit(
-        p.attackDamage,
-        Math.sign(dx) || p.attackDir,
+        hitDmg,
+        Math.sign(dx) || dir,
         p.attackHeavy,
       );
       e.lastSwing = p.swingId;
-      this.dealDamageFx(e, res, p.attackDamage, p.attackHeavy, p.attackDir);
+      if (wpn) {
+        this.weaponDealt.add(e);
+      }
+      this.dealDamageFx(e, res, hitDmg, p.attackHeavy, dir);
+      // Melee Ricochet modifier: successful melee hits fling a chasing bolt.
+      if (wpn && res !== 'immune' && this.runMods.includes('meleeRicochet')) {
+        this.tryMeleeRicochet(e, hitDmg);
+      }
     }
 
     for (const c of this.crates) {
       if (c.dead || c.lastSwing === p.swingId) continue;
       const dx = c.rect.x - p.x;
       const adx = Math.abs(dx);
-      const inFront = dx === 0 || Math.sign(dx) === p.attackDir || adx < 26;
-      if (!inFront) continue;
-      if (adx > 85 + CRATE_HALF || Math.abs(c.rect.y - p.y) > 130) continue;
+      if (!inFrontOrRadial(dx)) continue;
+      if (adx > reach + CRATE_HALF || Math.abs(c.rect.y - p.y) > 130) continue;
       c.lastSwing = p.swingId;
-      const dmg = p.attackDamage * (p.attackHeavy ? 1.5 : 1);
-      this.damageCrate(c, dmg, Math.sign(dx) || p.attackDir);
+      const dmg = hitDmg * (p.attackHeavy ? 1.5 : 1);
+      this.damageCrate(c, dmg, Math.sign(dx) || dir);
     }
 
     // Breakable barricades & explosive barrels share the crate swing rules.
@@ -3911,24 +4260,86 @@ export class PlayScene extends Phaser.Scene {
       if (bar.dead || bar.lastSwing === p.swingId) continue;
       const dx = bar.rect.x - p.x;
       const adx = Math.abs(dx);
-      const inFront = dx === 0 || Math.sign(dx) === p.attackDir || adx < 26;
-      if (!inFront) continue;
-      if (adx > 85 + bar.def.w / 2 || Math.abs(bar.rect.y - p.y) > 130) continue;
+      if (!inFrontOrRadial(dx)) continue;
+      if (adx > reach + bar.def.w / 2 || Math.abs(bar.rect.y - p.y) > 130) continue;
       bar.lastSwing = p.swingId;
-      const dmg = p.attackDamage * (p.attackHeavy ? 1.5 : 1);
-      this.damageBarricade(bar, dmg, Math.sign(dx) || p.attackDir);
+      const dmg = hitDmg * (p.attackHeavy ? 1.5 : 1);
+      this.damageBarricade(bar, dmg, Math.sign(dx) || dir);
     }
     for (const brl of [...this.barrels]) {
       if (brl.dead || brl.lastSwing === p.swingId) continue;
       const dx = brl.rect.x - p.x;
       const adx = Math.abs(dx);
-      const inFront = dx === 0 || Math.sign(dx) === p.attackDir || adx < 26;
-      if (!inFront) continue;
-      if (adx > 85 + BARREL_HALF || Math.abs(brl.rect.y - p.y) > 130) continue;
+      if (!inFrontOrRadial(dx)) continue;
+      if (adx > reach + BARREL_HALF || Math.abs(brl.rect.y - p.y) > 130) continue;
       brl.lastSwing = p.swingId;
-      const dmg = p.attackDamage * (p.attackHeavy ? 1.5 : 1);
-      this.damageBarrel(brl, dmg, Math.sign(dx) || p.attackDir);
+      const dmg = hitDmg * (p.attackHeavy ? 1.5 : 1);
+      this.damageBarrel(brl, dmg, Math.sign(dx) || dir);
     }
+  }
+
+  /** War Maul finisher shock ring: radial ground damage + guard break. */
+  private spawnWeaponRing(x: number, radius: number, dmg: number, dir: number): void {
+    const gy = this.groundTopAt(x);
+    fxRing(this, this.fxGroup, x, gy - 8, 20, radius, 0xff8a3d, 8, 380, 0.95, 0.36);
+    fxRing(this, this.fxGroup, x, gy - 8, 10, radius * 0.65, 0xffe14b, 4, 280, 0.85, 0.36, 40);
+    fxColumn(this, this.fxGroup, x, gy - 190, gy, 0xff8a3d, 60, 260);
+    fxBurst(this, this.fxGroup, x, gy - 14, 0xffb347, 12, 110, 0.5, 340);
+    this.dust.explode(10, x, gy - 4);
+    sound.hammer();
+    this.cameras.main.shake(150, 0.006);
+    for (const e of [...this.waves.enemies]) {
+      if (e.dead) continue;
+      if (Math.abs(e.x - x) <= radius + e.halfWidth && Math.abs(e.y - gy) < 170) {
+        const res = this.dealDamage(e, dmg, Math.sign(e.x - x) || dir, true);
+        if (res !== 'immune') this.weaponDealt.add(e);
+      }
+    }
+    for (const c of this.crates) {
+      if (c.dead) continue;
+      if (Math.abs(c.rect.x - x) <= radius + CRATE_HALF && Math.abs(c.rect.y - gy) < 150) {
+        this.damageCrate(c, dmg, Math.sign(c.rect.x - x) || dir);
+      }
+    }
+    for (const bar of [...this.barricades]) {
+      if (bar.dead) continue;
+      if (Math.abs(bar.rect.x - x) <= radius + bar.def.w / 2 && Math.abs(bar.rect.y - gy) < 150) {
+        this.damageBarricade(bar, dmg, Math.sign(bar.rect.x - x) || dir);
+      }
+    }
+    for (const brl of [...this.barrels]) {
+      if (brl.dead) continue;
+      if (Math.abs(brl.rect.x - x) <= radius + BARREL_HALF && Math.abs(brl.rect.y - gy) < 150) {
+        this.damageBarrel(brl, dmg, Math.sign(brl.rect.x - x) || dir);
+      }
+    }
+  }
+
+  /** Melee Ricochet modifier: fling a seeking bolt at the next nearby foe. */
+  private tryMeleeRicochet(from: Enemy, hitDmg: number): void {
+    let best: Enemy | null = null;
+    let bestD = 560;
+    for (const e of this.waves.enemies) {
+      if (e.dead || e === from) continue;
+      const d = Math.hypot(e.x - from.x, e.y - from.y);
+      if (d < bestD) {
+        bestD = d;
+        best = e;
+      }
+    }
+    if (!best) return;
+    const ang = Math.atan2(best.y - 30 - (from.y - 24), best.x - from.x);
+    this.firePowerBolt(ang, {
+      dmg: Math.max(1, Math.round(hitDmg * 0.45)),
+      speed: 780,
+      tint: 0x7df9ff,
+      homing: 7,
+      range: 520,
+      tag: 'mod-ricochet',
+      trail: 0x7df9ff,
+      tex: 'bolt-orb',
+      scale: 1.6,
+    });
   }
 
   private dealDamageFx(
@@ -4024,8 +4435,45 @@ export class PlayScene extends Phaser.Scene {
     if (!this.started || this.player.isHurt) return;
     if (this.cds[kind] > 0) return;
     const id = this.effPower;
-    this.cds[kind] = SPECIAL_CDS[id][kind];
+    const tune = POWER_TUNING[id];
+    const base = kind === 'tap' ? tune.tapCd : tune.holdCd;
+    const d = this.director;
+    this.cds[kind] = d && d.powerFree ? 0 : base * (d ? d.powerCdMult : 1);
+    this.echoCast = false;
+    this.echoFactor = 1;
+    this.powerCastHits = 0;
     this.castPower(id, kind);
+    // Power Echo modifier: schedule a weaker second cast shortly after.
+    if (this.runMods.includes('powerEcho')) {
+      this.powerEcho = { t: 0.38, id, kind };
+    }
+  }
+
+  /** Slight damage scaling for echo casts (Power Echo modifier). */
+  private powerDamage(base: number): number {
+    const mul = (this.director?.dealtMult ?? 1) * this.echoFactor;
+    return Math.max(1, Math.round(this.scaled(base) * mul));
+  }
+
+  /** Power hit bookkeeping: objective counters + style (style fuels Fever/Overdrive). */
+  private dealPowerDamage(
+    e: Enemy,
+    dmg: number,
+    dir: number,
+    heavy: boolean,
+    style = 6,
+  ): 'dead' | 'hit' | 'blocked' | 'immune' {
+    const res = this.dealDamage(e, dmg, dir, heavy);
+    if (res === 'immune') return res;
+    this.powerCastHits++;
+    this.powerHitCount++;
+    this.addObjStat('powerHits');
+    if (this.powerCastHits === 2) {
+      this.powerSweeps++;
+      this.addObjStat('sweeps');
+    }
+    this.director?.addStyle(style, this.directorHost);
+    return res;
   }
 
   /** Power-tinted silhouette overlay (hood, armor, cape, crown or gauntlets). */
@@ -4295,6 +4743,23 @@ export class PlayScene extends Phaser.Scene {
         g.arc(p.x, p.y - 15, 46 + i * 3, a0, a0 + 0.7);
         g.strokePath();
       }
+      // Each blocked hit leaves a jagged fracture until the Aegis shatters.
+      const cracks = p.shieldHits > 0 ? Math.max(0, 3 - p.shieldHits) : 0;
+      if (cracks > 0) {
+        const cy = p.y - 15;
+        for (let i = 0; i < cracks; i++) {
+          const base = -0.75 + i * 2.15 + Math.sin(now * 0.004 + i) * 0.05;
+          g.lineStyle(2.6, i >= 2 ? 0xff8aa5 : 0xfff2b0, 0.92);
+          g.beginPath();
+          g.moveTo(p.x + Math.cos(base) * 46, cy + Math.sin(base) * 46);
+          for (let s = 1; s <= 3; s++) {
+            const rr = 46 - s * 12;
+            const aa = base + (s % 2 === 0 ? 0.17 : -0.15);
+            g.lineTo(p.x + Math.cos(aa) * rr, cy + Math.sin(aa) * rr);
+          }
+          g.strokePath();
+        }
+      }
     } else {
       if (this.bubble) {
         this.bubble.destroy();
@@ -4311,26 +4776,26 @@ export class PlayScene extends Phaser.Scene {
     }
   }
 
-  /** Sovereign shield negated a hit: prismatic refraction burst + pushback flash. */
-  private onShieldBlocked(): void {
+  /** Sovereign shield negated a hit: cracked bubble → prismatic resonances → shatter. */
+  private onShieldBlocked(remaining: number): void {
     const p = this.player;
     const ring = this.add
       .circle(p.x, p.y - 15, 46)
-      .setStrokeStyle(5, 0x3dff9e, 0.95)
+      .setStrokeStyle(remaining > 0 ? 5 : 7, remaining > 0 ? 0x3dff9e : 0xff5c7a, 0.95)
       .setDepth(7)
       .setBlendMode(Phaser.BlendModes.ADD);
     this.fxGroup?.add(ring);
     this.tweens.add({
       targets: ring,
-      scale: 1.55,
+      scale: remaining > 0 ? 1.55 : 2.1,
       alpha: 0,
-      duration: 240,
+      duration: remaining > 0 ? 240 : 340,
       ease: 'Cubic.easeOut',
       onComplete: () => ring.destroy(),
     });
     const prism = this.add
       .circle(p.x, p.y - 15, 40)
-      .setStrokeStyle(3, 0xffe14d, 0.8)
+      .setStrokeStyle(3, remaining > 0 ? 0xffe14d : 0xff8aa5, 0.8)
       .setDepth(7)
       .setBlendMode(Phaser.BlendModes.ADD);
     this.fxGroup?.add(prism);
@@ -4343,10 +4808,27 @@ export class PlayScene extends Phaser.Scene {
       ease: 'Cubic.easeOut',
       onComplete: () => prism.destroy(),
     });
-    this.sparksBlock.explode(14, p.x, p.y - 20);
-    this.floatingText(p.x, p.y - 98, 'REFLECT', '#8dffb8');
-    this.freeze(30);
-    this.cameras.main.shake(70, 0.003);
+    this.sparksBlock.explode(remaining > 0 ? 14 : 24, p.x, p.y - 20);
+    if (remaining > 0) {
+      fxBurst(this, this.fxGroup, p.x, p.y - 15, 0xffe14d, 8, 74, 0.4, 320);
+      this.floatingText(p.x, p.y - 98, `AEGIS BLOCK · ${remaining}`, '#8dffb8');
+      this.freeze(30);
+      this.cameras.main.shake(70, 0.003);
+    } else if (p.shieldT > 0) {
+      // Legacy / externally-set shield without a charge count: hold + reflect.
+      fxBurst(this, this.fxGroup, p.x, p.y - 15, 0x8dffb8, 10, 78, 0.45, 320);
+      this.floatingText(p.x, p.y - 98, 'REFLECT', '#8dffb8');
+      this.freeze(24);
+      this.cameras.main.shake(60, 0.0025);
+    } else {
+      // Final charge spent: the Aegis cracks apart into shards.
+      fxRing(this, this.fxGroup, p.x, p.y - 15, 10, 190, 0x3dff9e, 7, 420, 0.95);
+      fxBurst(this, this.fxGroup, p.x, p.y - 15, 0x3dff9e, 16, 150, 0.55, 460);
+      fxFlash(this, this.fxGroup, p.x, p.y - 15, 0x8dffb8, 0.6, 2.2, 260, 0.85);
+      this.floatingText(p.x, p.y - 98, 'AEGIS SHATTERED', '#ff8aa5');
+      this.freeze(70);
+      this.cameras.main.shake(150, 0.006);
+    }
   }
 
   /** Highest solid top directly below (or at) the given feet position. */
@@ -4530,158 +5012,290 @@ export class PlayScene extends Phaser.Scene {
 
   private castPower(id: PowerId, kind: 'tap' | 'hold'): void {
     const p = this.player;
+    const t = POWER_TUNING[id];
     const ang = this.aimAngle();
+    const dir = p.facingDir;
     switch (id) {
       case 'web':
         if (kind === 'tap') {
           this.firePowerBolt(ang, {
-            dmg: this.scaled(6),
-            speed: 880,
+            dmg: this.powerDamage(t.tapDmg),
+            speed: t.tapSpeed,
             tint: 0x7dffb0,
-            pull: 1,
+            pull: t.pull ?? 70,
+            slow: t.slow ?? 0.25,
+            slowTime: t.slowTime ?? 1.2,
+            range: t.range,
             tex: 'web-bolt',
+            tag: 'power-web',
+            trail: 0x7dffb0,
           });
-          this.spawnPowerTrail(ang, 0x7dffb0, 92, 4);
+          this.spawnPowerTrail(ang, 0x7dffb0, 108, 5);
+          fxRing(
+            this,
+            this.fxGroup,
+            p.x + Math.cos(ang) * 30,
+            p.y - 30,
+            6,
+            34,
+            0x7dffb0,
+            3,
+            200,
+            0.85,
+          );
           sound.web();
         } else {
-          for (const off of [-0.24, 0, 0.24]) {
+          const bolts = t.bolts ?? 3;
+          const spread = t.spread ?? 0.24;
+          for (let i = 0; i < bolts; i++) {
+            const off = (i - (bolts - 1) / 2) * spread;
             this.firePowerBolt(ang + off, {
-              dmg: this.scaled(6),
-              speed: 880,
+              dmg: this.powerDamage(t.holdDmg),
+              speed: t.tapSpeed,
               tint: 0x7dffb0,
-              pull: 1,
+              root: t.root ?? 0.8,
+              slow: t.slow ?? 0.25,
+              slowTime: t.slowTime ?? 1.2,
+              range: t.range,
               tex: 'web-bolt',
+              tag: 'power-web',
+              trail: 0x7dffb0,
             });
-            this.spawnPowerTrail(ang + off, 0x7dffb0, 72, 3);
+            this.spawnPowerTrail(ang + off, 0x7dffb0, 82, 3);
           }
+          fxArc(this, this.fxGroup, p.x, p.y - 30, 44, -0.9, 0.9, 0x7dffb0, 5, 220, 26);
           sound.web();
         }
         break;
       case 'mech':
         if (kind === 'tap') {
-          this.firePowerBolt(ang, { dmg: this.scaled(12), speed: 840, tint: 0x7db4ff });
-          this.spawnPowerTrail(ang, 0x7db4ff, 78, 5);
+          this.firePowerBolt(ang, {
+            dmg: this.powerDamage(t.tapDmg),
+            speed: t.tapSpeed,
+            tint: 0x7db4ff,
+            knock: t.knock ?? 520,
+            heavy: true,
+            range: t.range,
+            tag: 'power-mech',
+            trail: 0x7db4ff,
+          });
+          this.spawnPowerTrail(ang, 0x7db4ff, 84, 6);
+          fxRing(
+            this,
+            this.fxGroup,
+            p.x + Math.cos(ang) * 30,
+            p.y - 32,
+            6,
+            42,
+            0x7db4ff,
+            4,
+            220,
+            0.9,
+          );
           sound.bolt();
         } else {
-          this.beam = { t: 0.9, tick: 0, tickId: 0, dir: this.player.facingDir };
+          const beamTime = t.beamTime ?? 0.9;
+          this.beamImg?.destroy();
+          this.beam = {
+            t: beamTime,
+            tick: 0,
+            tickId: 0,
+            dir,
+            dmg: this.powerDamage(t.holdDmg),
+            echo: this.echoCast ? 1 : 0,
+          };
+          p.drT = Math.max(p.drT, beamTime + 0.12);
+          p.drMul = 1 - (t.dr ?? 0.25);
           this.beamImg = this.add
-            .image(p.x, p.y - 42, 'beam')
+            .image(p.x + dir * 215, p.y - 42, 'beam')
             .setDepth(7)
             .setBlendMode(Phaser.BlendModes.ADD)
             .setScale(6.7, 1.4)
             .setAlpha(0.9);
           this.beamRecoil = 1;
-          // Muzzle recoil kick + flash behind the shoulder.
           this.freeze(20);
           this.cameras.main.shake(90, 0.003);
-          const recoil = this.add
-            .circle(p.x - p.facingDir * 26, p.y - 42, 10)
-            .setStrokeStyle(4, 0x7db4ff, 0.9)
-            .setDepth(7);
-          this.fxGroup?.add(recoil);
-          this.tweens.add({
-            targets: recoil,
-            x: recoil.x - p.facingDir * 26,
-            scale: 2.6,
-            alpha: 0,
-            duration: 220,
-            onComplete: () => recoil.destroy(),
-          });
+          fxRing(this, this.fxGroup, p.x - dir * 20, p.y - 42, 18, 70, 0x7db4ff, 5, 260, 0.9, 0.7);
+          fxFlash(this, this.fxGroup, p.x + dir * 18, p.y - 42, 0x7db4ff, 0.4, 1.6, 240, 0.8);
+          if (!this.echoCast) this.floatingText(p.x, p.y - 104, 'AEGIS PLATING -25% DMG', '#7db4ff');
           sound.laser();
         }
         break;
       case 'storm':
         if (kind === 'tap') {
           this.firePowerBolt(ang, {
-            dmg: this.scaled(16),
-            speed: 640,
-            tint: 0xffffff,
+            dmg: this.powerDamage(t.tapDmg),
+            speed: t.tapSpeed,
+            tint: 0xffe14d,
             boomerang: true,
-            range: 430,
+            range: t.range,
+            heavy: true,
+            knock: 160,
+            slow: 0.2,
+            slowTime: 0.9,
+            tag: 'power-storm',
+            trail: 0xffe14d,
           });
           this.spawnHammerArc(ang);
+          fxRing(this, this.fxGroup, p.x + dir * 28, p.y - 34, 8, 52, 0xffe14d, 4, 240, 0.9);
           sound.hammer();
         } else {
-          this.pendingSlam = { t: 0.5, x: p.x };
+          this.pendingSlam = {
+            t: t.slamTime ?? 0.5,
+            x: p.x,
+            dmg: this.powerDamage(t.holdDmg),
+            echo: this.echoCast ? 1 : 0,
+          };
+          this.slamTelegraph?.destroy();
           this.slamTelegraph = this.add
-            .circle(p.x, p.y - 10, 300, 0xffe14d, 0.07)
-            .setStrokeStyle(3, 0xffe14d, 0.7)
+            .ellipse(p.x, this.groundTopAt(p.x) - 8, 600, 126, 0xffe14d, 0.07)
+            .setStrokeStyle(3, 0xffe14d, 0.75)
             .setDepth(2);
+          fxRing(this, this.fxGroup, p.x, p.y - 40, 10, 90, 0xffe14d, 4, 300, 0.85, 0.42);
+          sound.zap();
         }
         break;
       case 'sovereign':
         if (kind === 'tap') {
-          this.firePowerBolt(ang, { dmg: this.scaled(14), speed: 840, tint: 0x3dff9e });
-          this.spawnPowerTrail(ang, 0x3dff9e, 86, 4);
+          const n = t.targets ?? 2;
+          for (let i = 0; i < n; i++) {
+            const off = n > 1 ? (i - (n - 1) / 2) * 0.34 : 0;
+            this.firePowerBolt(ang + off, {
+              dmg: this.powerDamage(t.tapDmg),
+              speed: t.tapSpeed,
+              tint: 0x3dff9e,
+              homing: 5.2,
+              hits: 2,
+              range: t.range,
+              tag: 'power-sovereign',
+              trail: 0x3dff9e,
+            });
+            this.spawnPowerTrail(ang + off, 0x3dff9e, 88, 4);
+          }
           sound.magic();
         } else {
-          p.shieldT = 4;
-          this.floatingText(p.x, p.y - 90, 'AEGIS', '#3dff9e');
-          const ring = this.add
-            .circle(p.x, p.y - 15, 30)
-            .setStrokeStyle(4, 0x3dff9e, 0.9)
-            .setDepth(7);
-          this.fxGroup?.add(ring);
-          this.tweens.add({
-            targets: ring,
-            scale: 2.3,
-            alpha: 0,
-            duration: 280,
-            ease: 'Cubic.easeOut',
-            onComplete: () => ring.destroy(),
-          });
-          sound.magic();
+          this.castAegisPulse(
+            this.powerDamage(t.pulseDmg ?? 12),
+            t.pulseRadius ?? 165,
+            t.shieldTime ?? 4,
+            t.shieldHits ?? 3,
+          );
         }
         break;
       case 'fist':
         if (kind === 'tap') {
-          this.shockwave(210, this.scaled(20));
+          this.fistWindup = {
+            t: t.windup ?? 0.12,
+            x: p.x,
+            dir,
+            radius: t.range,
+            dmg: this.powerDamage(t.tapDmg),
+            hold: false,
+          };
+          fxRing(this, this.fxGroup, p.x, p.y - 30, 10, 64, 0xffd34d, 4, 180, 0.9);
+          fxFlash(this, this.fxGroup, p.x + dir * 22, p.y - 30, 0xffd34d, 0.3, 1.4, 180, 0.85);
+          sound.bolt();
         } else {
-          this.ultimate();
+          const holdDmg = this.powerDamage(t.holdDmg);
+          const radius = t.holdRadius ?? 330;
+          // Star-charge windup: super armor keeps the cast alive through hits.
+          p.superArmorT = Math.max(p.superArmorT, 0.95);
+          fxRing(this, this.fxGroup, p.x, p.y - 28, 20, 150, 0xffe14d, 8, 260, 0.95, 0.8);
+          fxBurst(this, this.fxGroup, p.x, p.y - 34, 0xfff2b0, 14, 130, 0.55, 300);
+          this.fistWindup = {
+            t: 0.14,
+            x: p.x,
+            dir,
+            radius,
+            dmg: holdDmg,
+            hold: true,
+          };
         }
         break;
     }
   }
 
-  private shockwave(radius: number, dmg: number): void {
+  /** Sovereign hold: Aegis shield (3 blocks) + casting knockback pulse + orb reflect. */
+  private castAegisPulse(dmg: number, radius: number, shieldTime: number, shieldHits: number): void {
     const p = this.player;
-    this.spawnGauntletPunch(p.facingDir, radius > 260);
+    p.shieldT = Math.max(p.shieldT, shieldTime);
+    p.shieldHits = Math.max(p.shieldHits, shieldHits);
+    this.floatingText(p.x, p.y - 96, 'AEGIS', '#3dff9e');
+    fxRing(this, this.fxGroup, p.x, p.y - 15, 24, radius, 0x3dff9e, 7, 360, 0.95, 0.72);
+    fxRing(this, this.fxGroup, p.x, p.y - 15, 12, radius * 0.7, 0xffe14d, 4, 300, 0.85, 0.72, 60);
+    fxFlash(this, this.fxGroup, p.x, p.y - 20, 0x3dff9e, 0.5, 2.0, 260, 0.8);
+    for (const e of [...this.waves.enemies]) {
+      if (e.dead) continue;
+      if (Math.abs(e.x - p.x) > radius || Math.abs(e.y - p.y) > 170) continue;
+      const dir = Math.sign(e.x - p.x) || p.facingDir;
+      this.dealPowerDamage(e, dmg, dir, true, 8);
+      if (!e.dead) e.setVelocity(dir * 420, -230);
+    }
+    for (const c of this.crates) {
+      if (c.dead) continue;
+      if (Math.abs(c.rect.x - p.x) > radius || Math.abs(c.rect.y - p.y) > 140) continue;
+      this.damageCrate(c, dmg, Math.sign(c.rect.x - p.x) || p.facingDir);
+    }
+    // Reflected caster orbs convert into coins; enemy relic shots pop mid-air.
+    for (const orb of [...this.orbs]) {
+      if (Math.abs(orb.x - p.x) > radius || Math.abs(orb.y - p.y) > radius) continue;
+      orb.fizzle();
+      this.spawnCoinAt(orb.x, orb.y - 10, Phaser.Math.Between(-120, 120), -260);
+      fxRing(this, this.fxGroup, orb.x, orb.y, 8, 44, 0x3dff9e, 3, 220, 0.9);
+      fxBurst(this, this.fxGroup, orb.x, orb.y, 0x3dff9e, 8, 60, 0.4, 300);
+    }
+    for (const shot of [...this.enemyShots]) {
+      if (Math.abs(shot.x - p.x) > radius || Math.abs(shot.y - (p.y - 20)) > radius) continue;
+      shot.dead = true;
+      fxBurst(this, this.fxGroup, shot.x, shot.y, 0x3dff9e, 8, 56, 0.4, 280);
+    }
+    this.cameras.main.shake(120, 0.004);
+    sound.magic();
+  }
+
+  private shockwave(radius: number, dmg: number, dir = this.player.facingDir): void {
+    const p = this.player;
+    this.spawnGauntletPunch(dir, radius > 260);
     const ring = this.add
-      .circle(p.x, p.y - 20, 12)
+      .ellipse(p.x, this.groundTopAt(p.x) - 10, 48, 18)
       .setStrokeStyle(5, 0xffd34d, 0.95)
-      .setDepth(7);
+      .setDepth(7)
+      .setBlendMode(Phaser.BlendModes.ADD);
     this.fxGroup?.add(ring);
     this.tweens.add({
       targets: ring,
-      scaleX: radius / 12,
-      scaleY: radius / 12,
+      scaleX: radius / 24,
+      scaleY: (radius / 24) * 2.2,
       alpha: 0,
       duration: 380,
       ease: 'Cubic.easeOut',
       onComplete: () => ring.destroy(),
     });
+    fxRing(this, this.fxGroup, p.x, p.y - 26, 14, radius * 0.85, 0xffd34d, 6, 320, 0.85, 0.78);
+    fxFlash(this, this.fxGroup, p.x + dir * 34, p.y - 32, 0xffe14d, 0.4, 1.7, 220, 0.85);
+    fxBurst(this, this.fxGroup, p.x + dir * 40, p.y - 30, 0xffd34d, 12, 84, 0.5, 340);
     for (const e of [...this.waves.enemies]) {
       if (e.dead) continue;
-      if (Math.abs(e.x - p.x) < radius && Math.abs(e.y - p.y) < 140) {
-        this.dealDamage(e, dmg, Math.sign(e.x - p.x) || p.facingDir, true);
+      if (Math.abs(e.x - p.x) < radius && Math.abs(e.y - p.y) < 160) {
+        this.dealPowerDamage(e, dmg, Math.sign(e.x - p.x) || dir, true, 8);
       }
     }
     for (const c of this.crates) {
       if (c.dead) continue;
       if (Math.abs(c.rect.x - p.x) < radius && Math.abs(c.rect.y - p.y) < 140) {
-        this.damageCrate(c, dmg, Math.sign(c.rect.x - p.x) || p.facingDir);
+        this.damageCrate(c, dmg, Math.sign(c.rect.x - p.x) || dir);
       }
     }
     for (const bar of [...this.barricades]) {
       if (bar.dead) continue;
       if (Math.abs(bar.rect.x - p.x) < radius && Math.abs(bar.rect.y - p.y) < 140) {
-        this.damageBarricade(bar, dmg, Math.sign(bar.rect.x - p.x) || p.facingDir);
+        this.damageBarricade(bar, dmg, Math.sign(bar.rect.x - p.x) || dir);
       }
     }
     for (const brl of [...this.barrels]) {
       if (brl.dead) continue;
       if (Math.abs(brl.rect.x - p.x) < radius && Math.abs(brl.rect.y - p.y) < 140) {
-        this.damageBarrel(brl, dmg, Math.sign(brl.rect.x - p.x) || p.facingDir);
+        this.damageBarrel(brl, dmg, Math.sign(brl.rect.x - p.x) || dir);
       }
     }
     this.sparksHit.explode(24, p.x, p.y - 30);
@@ -4690,51 +5304,74 @@ export class PlayScene extends Phaser.Scene {
     this.cameras.main.shake(160, 0.006);
   }
 
-  private ultimate(): void {
+  private ultimate(dmg: number, radius: number, dir = this.player.facingDir): void {
     const p = this.player;
-    this.spawnGauntletPunch(p.facingDir, true);
+    this.spawnGauntletPunch(dir, true);
     this.floatingText(p.x, p.y - 110, 'COSMIC FIST', '#ffd34d');
-    for (const e of [...this.waves.enemies]) {
-      if (e.dead) continue;
-      this.dealDamage(e, this.scaled(70), Math.sign(e.x - p.x) || p.facingDir, true);
-    }
-    for (const c of this.crates) {
-      if (c.dead) continue;
-      this.damageCrate(c, this.scaled(70), Math.sign(c.rect.x - p.x) || p.facingDir);
-    }
-    for (const bar of [...this.barricades]) {
-      if (bar.dead) continue;
-      this.damageBarricade(bar, this.scaled(70), Math.sign(bar.rect.x - p.x) || p.facingDir);
-    }
-    for (const brl of [...this.barrels]) {
-      if (brl.dead) continue;
-      this.damageBarrel(brl, this.scaled(70), Math.sign(brl.rect.x - p.x) || p.facingDir);
-    }
+    // Astral star shock: big ellipse wavefront reading the real hit radius.
     const ring = this.add
-      .circle(p.x, p.y - 20, 20)
-      .setStrokeStyle(8, 0xfff2b0, 1)
-      .setDepth(8);
+      .ellipse(p.x, this.groundTopAt(p.x) - 10, 56, 22)
+      .setStrokeStyle(9, 0xfff2b0, 1)
+      .setDepth(8)
+      .setBlendMode(Phaser.BlendModes.ADD);
     this.fxGroup?.add(ring);
     this.tweens.add({
       targets: ring,
-      scaleX: 30,
-      scaleY: 30,
+      scaleX: radius / 26,
+      scaleY: (radius / 26) * 2.4,
       alpha: 0,
-      duration: 700,
+      duration: 640,
       ease: 'Cubic.easeOut',
       onComplete: () => ring.destroy(),
     });
+    fxRing(this, this.fxGroup, p.x, p.y - 26, 22, radius, 0xffd34d, 10, 520, 0.95, 0.7);
+    fxRing(this, this.fxGroup, p.x, p.y - 26, 12, radius * 0.72, 0xff5ce1, 6, 420, 0.9, 0.7, 70);
+    fxFlash(this, this.fxGroup, p.x, p.y - 34, 0xfff2b0, 0.7, 3.0, 340, 0.9);
+    for (const e of [...this.waves.enemies]) {
+      if (e.dead) continue;
+      if (Math.abs(e.x - p.x) < radius && Math.abs(e.y - p.y) < 190) {
+        this.dealPowerDamage(e, dmg, Math.sign(e.x - p.x) || dir, true, 10);
+      }
+    }
+    for (const c of this.crates) {
+      if (c.dead) continue;
+      if (Math.abs(c.rect.x - p.x) < radius && Math.abs(c.rect.y - p.y) < 170) {
+        this.damageCrate(c, dmg, Math.sign(c.rect.x - p.x) || dir);
+      }
+    }
+    for (const bar of [...this.barricades]) {
+      if (bar.dead) continue;
+      if (Math.abs(bar.rect.x - p.x) < radius && Math.abs(bar.rect.y - p.y) < 170) {
+        this.damageBarricade(bar, dmg, Math.sign(bar.rect.x - p.x) || dir);
+      }
+    }
+    for (const brl of [...this.barrels]) {
+      if (brl.dead) continue;
+      if (Math.abs(brl.rect.x - p.x) < radius && Math.abs(brl.rect.y - p.y) < 170) {
+        this.damageBarrel(brl, dmg, Math.sign(brl.rect.x - p.x) || dir);
+      }
+    }
     sound.shock();
     sound.bossRoar();
-    this.freeze(140);
-    this.cameras.main.shake(320, 0.012);
+    this.freeze(150);
+    this.cameras.main.shake(340, 0.013);
+    this.cameras.main.flash(160, 255, 226, 140, false);
   }
 
-  private executeSlam(x: number): void {
+  private executeSlam(x: number, slamDmg?: number, echoFlag?: number): void {
+    const slam = this.pendingSlam;
+    const st = POWER_TUNING.storm;
+    const dmg = slamDmg ?? slam?.dmg ?? this.powerDamage(st.holdDmg);
+    void echoFlag;
     this.slamTelegraph?.destroy();
     this.slamTelegraph = null;
     this.pendingSlam = null;
     const p = this.player;
+    const gy = this.groundTopAt(x);
+    fxRing(this, this.fxGroup, x, gy - 8, 30, 320, 0xffe14d, 10, 420, 0.95, 0.42);
+    fxRing(this, this.fxGroup, x, gy - 8, 16, 240, 0xffffff, 5, 320, 0.9, 0.42, 50);
+    fxColumn(this, this.fxGroup, x, gy - 430, gy, 0xffe14d, 86, 320);
+    fxFlash(this, this.fxGroup, x, gy - 30, 0xfff2b0, 0.7, 3.0, 320, 0.9);
     for (let i = 0; i < 7; i++) {
       const zx = Phaser.Math.Clamp(x + Phaser.Math.Between(-160, 160), 60, ARENA_W - 60);
       const zy = Phaser.Math.Between(80, 420);
@@ -4754,77 +5391,107 @@ export class PlayScene extends Phaser.Scene {
     }
     for (const e of [...this.waves.enemies]) {
       if (e.dead) continue;
-      if (Math.abs(e.x - x) < 300 && Math.abs(e.y - p.y) < 170) {
-        this.dealDamage(e, this.scaled(34), Math.sign(e.x - x) || 1, true);
+      if (Math.abs(e.x - x) < 300 && Math.abs(e.y - p.y) < 180) {
+        this.dealPowerDamage(e, dmg, Math.sign(e.x - x) || 1, true, 10);
       }
     }
     for (const c of this.crates) {
       if (c.dead) continue;
-      if (Math.abs(c.rect.x - x) < 300 && Math.abs(c.rect.y - p.y) < 170) {
-        this.damageCrate(c, this.scaled(34), Math.sign(c.rect.x - x) || 1);
+      if (Math.abs(c.rect.x - x) < 300 && Math.abs(c.rect.y - p.y) < 180) {
+        this.damageCrate(c, dmg, Math.sign(c.rect.x - x) || 1);
       }
     }
     for (const bar of [...this.barricades]) {
       if (bar.dead) continue;
-      if (Math.abs(bar.rect.x - x) < 300 && Math.abs(bar.rect.y - p.y) < 170) {
-        this.damageBarricade(bar, this.scaled(34), Math.sign(bar.rect.x - x) || 1);
+      if (Math.abs(bar.rect.x - x) < 300 && Math.abs(bar.rect.y - p.y) < 180) {
+        this.damageBarricade(bar, dmg, Math.sign(bar.rect.x - x) || 1);
       }
     }
     for (const brl of [...this.barrels]) {
       if (brl.dead) continue;
-      if (Math.abs(brl.rect.x - x) < 300 && Math.abs(brl.rect.y - p.y) < 170) {
-        this.damageBarrel(brl, this.scaled(34), Math.sign(brl.rect.x - x) || 1);
+      if (Math.abs(brl.rect.x - x) < 300 && Math.abs(brl.rect.y - p.y) < 180) {
+        this.damageBarrel(brl, dmg, Math.sign(brl.rect.x - x) || 1);
       }
     }
+    // Lingering static: three crackling zones keep ticking for lingerTime.
+    const lingerDmg = this.powerDamage(st.lingerDmg ?? 8);
+    const every = st.lingerTick ?? 0.4;
+    const lingerTicks = Math.max(1, Math.round((st.lingerTime ?? 1.6) / every));
+    const left = Math.max(0, lingerTicks - 1);
+    for (const off of [-150, 0, 150]) {
+      const zx = Phaser.Math.Clamp(x + off, 70, ARENA_W - 70);
+      const zy = this.groundTopAt(zx);
+      this.chaosStrikes.push({
+        x: zx,
+        y: zy - 10,
+        r: 86,
+        t: 0.2,
+        delay: 0.2,
+        every,
+        left,
+        dmg: lingerDmg,
+        color: 0x5eeaff,
+        kind: 'static',
+        hitEnemies: true,
+        hitPlayer: false,
+        heavy: false,
+        life: 0.2,
+      });
+    }
     sound.zap();
-    this.freeze(80);
-    this.cameras.main.shake(240, 0.009);
+    this.freeze(90);
+    this.cameras.main.shake(260, 0.01);
   }
 
   private updateBeam(dt: number): void {
     const b = this.beam;
     if (!b) return;
     const p = this.player;
+    const st = POWER_TUNING.mech;
+    const range = st.range ?? 430;
+    const tickDmg = b.dmg ?? this.powerDamage(st.holdDmg);
     b.t -= dt;
     b.tick -= dt;
+    // Armor-Mech plating: 25% damage reduction for the full channel.
+    if (b.t > 0) p.drT = Math.max(p.drT, b.t + 0.04);
     if (this.beamImg) {
       this.beamImg
-        .setPosition(p.x + b.dir * 215, p.y - 42)
+        .setPosition(p.x + b.dir * (range / 2), p.y - 42)
         .setFlipX(b.dir < 0)
         .setAlpha(0.55 + Math.random() * 0.35);
     }
     if (b.tick <= 0) {
-      b.tick = 0.05;
+      b.tick = st.tick ?? 0.05;
       b.tickId = -(++this.beamTickSeq);
-      const x0 = Math.min(p.x, p.x + b.dir * 430);
-      const x1 = Math.max(p.x, p.x + b.dir * 430);
+      const x0 = Math.min(p.x, p.x + b.dir * range);
+      const x1 = Math.max(p.x, p.x + b.dir * range);
       for (const e of [...this.waves.enemies]) {
         if (e.dead || e.lastBeamId === b.tickId) continue;
         if (e.x < x0 - 10 || e.x > x1 + 10) continue;
-        if (Math.abs(e.y - (p.y - 42)) > 80) continue;
+        if (Math.abs(e.y - (p.y - 42)) > 90) continue;
         e.lastBeamId = b.tickId;
-        this.dealDamage(e, this.scaled(7), b.dir, false);
+        this.dealPowerDamage(e, tickDmg, b.dir, false, 3);
       }
       for (const c of this.crates) {
         if (c.dead || c.lastBeamId === b.tickId) continue;
         if (c.rect.x < x0 - 10 || c.rect.x > x1 + 10) continue;
         if (Math.abs(c.rect.y - (p.y - 42)) > 76) continue;
         c.lastBeamId = b.tickId;
-        this.damageCrate(c, this.scaled(7), b.dir);
+        this.damageCrate(c, tickDmg, b.dir);
       }
       for (const bar of [...this.barricades]) {
         if (bar.dead || bar.lastBeamId === b.tickId) continue;
         if (bar.rect.x < x0 - 10 || bar.rect.x > x1 + 10) continue;
         if (Math.abs(bar.rect.y - (p.y - 42)) > 76) continue;
         bar.lastBeamId = b.tickId;
-        this.damageBarricade(bar, this.scaled(7), b.dir);
+        this.damageBarricade(bar, tickDmg, b.dir);
       }
       for (const brl of [...this.barrels]) {
         if (brl.dead || brl.lastBeamId === b.tickId) continue;
         if (brl.rect.x < x0 - 10 || brl.rect.x > x1 + 10) continue;
         if (Math.abs(brl.rect.y - (p.y - 42)) > 76) continue;
         brl.lastBeamId = b.tickId;
-        this.damageBarrel(brl, this.scaled(7), b.dir);
+        this.damageBarrel(brl, tickDmg, b.dir);
       }
     }
     if (b.t <= 0) {
@@ -5110,6 +5777,39 @@ export class PlayScene extends Phaser.Scene {
     if (this.lcNextEl) {
       this.lcNextEl.disabled = this.pendingAd;
     }
+    if (this.lcSummaryEl) {
+      this.lcSummaryEl.textContent = this.summaryText;
+      this.lcSummaryEl.classList.toggle('hidden', !this.summaryText);
+    }
+    if (this.lcModsEl) {
+      this.lcModsEl.innerHTML = '';
+      for (const id of this.modOffered) {
+        const def = MOD_BY_ID[id];
+        const picked = this.modPicked === id;
+        const card = document.createElement('button');
+        card.type = 'button';
+        card.className = `mod-card${picked ? ' picked' : ''}`;
+        card.dataset.mod = id;
+        card.disabled = this.modPicked !== null;
+        card.style.setProperty('--mod', def.css);
+        card.setAttribute(
+          'aria-label',
+          picked ? `${def.name} equipped for this run` : `Pick modifier: ${def.name}. ${def.desc}`,
+        );
+        const name = document.createElement('span');
+        name.className = 'mc-name';
+        name.textContent = picked ? `${def.name.toUpperCase()} ✓` : def.name.toUpperCase();
+        const desc = document.createElement('span');
+        desc.className = 'mc-desc';
+        desc.textContent = def.desc;
+        card.append(name, desc);
+        this.lcModsEl.appendChild(card);
+      }
+    }
+    if (this.lcNextSubEl) {
+      const nxt = twistForLevel(this.waves.level + 1);
+      this.lcNextSubEl.textContent = `NEXT: ${nxt.name.toUpperCase()}`;
+    }
     if (this.lcNoticeEl) {
       this.lcNoticeEl.textContent = this.shopNotice;
       this.lcNoticeEl.classList.toggle('hidden', !this.shopNotice);
@@ -5317,7 +6017,15 @@ export class PlayScene extends Phaser.Scene {
       base = POWER_HINTS[id];
       this.powerHintCache[id] = base;
     }
-    const hint = cd > 0 ? `${base} · CD ${cd.toFixed(1)}s` : base;
+    if (cd > 0) {
+      // Overdrive refunds cooldowns completely, so hide the stale CD readout.
+      if (this.director?.powerFree) {
+        this.cds.tap = 0;
+        this.cds.hold = 0;
+      }
+    }
+    const cdNow = Math.max(this.cds.tap, this.cds.hold);
+    const hint = cdNow > 0 ? `${base} · CD ${cdNow.toFixed(1)}s` : base;
     if (hint !== this.lastHudHint) {
       this.lastHudHint = hint;
       if (this.powerHintEl) this.powerHintEl.textContent = hint;
@@ -5401,9 +6109,26 @@ export class PlayScene extends Phaser.Scene {
     this.orbs.push(orb);
   }
 
+  /** Coins granted per collected coin pickup (Overdrive / Gold Rush / Coin Rain). */
+  private coinPickupValue(): number {
+    const base = this.director?.coinWorth ?? 1;
+    const gold = this.evRun?.id === 'goldrush' ? 2 : 1;
+    return Math.max(1, Math.round(base * gold));
+  }
+
   private onEnemyKilled(e: Enemy): void {
     sound.enemyDie();
-    const scores: Record<string, number> = {
+    this.killsThisLevel++;
+    this.addObjStat('kills');
+    const byWeapon = this.weaponDealt.has(e);
+    if (byWeapon) {
+      this.weaponKills++;
+      this.addObjStat('weaponKills');
+    }
+    const d = this.director;
+    d?.onKill(e.kind, this.directorHost);
+    this.addStyleFor(byWeapon ? 8 : 4);
+    const scoreBase: Record<string, number> = {
       brawler: 10,
       brute: 25,
       caster: 15,
@@ -5412,7 +6137,9 @@ export class PlayScene extends Phaser.Scene {
       construct: 10,
       boss: 100,
     };
-    this.addScore(scores[e.kind] ?? 10);
+    const frenzyMul = this.frenzyEventT > 0 ? 2 : 1;
+    const odMul = d?.odActive ? 1.5 : 1;
+    this.addScore(Math.round((scoreBase[e.kind] ?? 10) * frenzyMul * odMul));
     // Pit deaths happen deep below the floor; drop their coins at the pit rim
     // on the nearest solid ledge and scatter them away from the hole so the
     // reward is never lost to the abyss.
@@ -5430,7 +6157,32 @@ export class PlayScene extends Phaser.Scene {
       construct: 1,
       boss: 10,
     };
-    const base = counts[e.kind] ?? 2;
+    let base = counts[e.kind] ?? 2;
+    if (e.elite) base = Math.round(base * 2.2);
+    if (e === this.supplyTarget) {
+      this.supplyTarget = null;
+      base += 10;
+      const wid = randomWeaponId(this.player.weaponId);
+      this.spawnWeaponPickup(sx, sy - 40, wid, Phaser.Math.Between(-90, 90), -320, 0.3, 0.6);
+      this.showToast('PIÑATA SMASHED', 'COIN BURST + RELIC DROP', '#ffd34d');
+    }
+    if (e === this.bountyTarget) {
+      this.bountyTarget = null;
+      this.grantCoins(30);
+      this.addScore(120);
+      this.showToast('BOUNTY CLAIMED', '+30 COINS · +120 SCORE', '#3dff9e');
+      fxRing(this, this.fxGroup, sx, sy - 20, 14, 110, 0x3dff9e, 5, 340, 0.9);
+    }
+    if (e === this.twistBoss) {
+      this.twistBoss = null;
+      if (this.setPiece?.def.id === 'twistedRematch') {
+        this.setPiece.done = true;
+        this.grantCoins(60);
+        this.addScore(400);
+        this.showToast('TWISTED REMATCH WON', '+60 COINS · +400 SCORE', '#ff5ce1');
+      }
+    }
+    if (e.kind === 'boss' && this.twistBoss === e) this.twistBoss = null;
     // Scale kill drops by difficulty; carry fractions so averages stay exact.
     this.coinCarry += base * this.coinMul;
     const n = Math.floor(this.coinCarry + 1e-6);
@@ -5449,6 +6201,15 @@ export class PlayScene extends Phaser.Scene {
           : Phaser.Math.Between(-320, -120),
       );
     }
+    if (e.elite) {
+      this.grantCoins(12);
+      this.floatingText(sx, sy - 68, 'GIANT LOOT +12', '#ffd34d');
+    }
+  }
+
+  /** Small helper so kills award style without touching Overdrive checks. */
+  private addStyleFor(points: number): void {
+    this.director?.addStyle(points, this.directorHost);
   }
 
   private setupQA(): void {
@@ -5464,6 +6225,12 @@ export class PlayScene extends Phaser.Scene {
    */
   private spawnSlash(): void {
     const p = this.player;
+    const wDef = p.weaponDef;
+    const wSwing = p.currentSwing;
+    if (wDef && wSwing) {
+      this.spawnWeaponSwingFx(wDef, wSwing, p.attackDir);
+      return;
+    }
     const heavy = p.attackHeavy;
     const combo = p.comboIndex;
     if (heavy) {
@@ -5680,6 +6447,9 @@ export class PlayScene extends Phaser.Scene {
         ` | BAY ${this.plan.extraction.mode}@${this.plan.extraction.floorY} lift ${this.plan.extraction.liftX}` +
         `\nREACH ${this.plan.report.ok ? 'OK' : 'FAIL'} rise ${this.plan.report.maxRise} gap ${this.plan.report.maxBaseGap}` +
         `\nP ${this.player.debugInfo()} @(${Math.round(this.player.x)},${Math.round(this.player.y)})` +
+        `\nCHAOS ${this.director?.debugState() ?? 'off'} | weapon ${this.player.weaponId ?? 'none'}:${this.player.weaponHits}/${Math.ceil(this.player.weaponLife)} | mods ${this.runMods.join(',') || 'none'}` +
+        ` | obj ${this.objectives.map((o) => `${o.def.id}:${Math.min(o.def.goal, this.objStats[o.def.stat] ?? 0)}/${o.def.goal}${o.done ? '✓' : ''}`).join(' ')}` +
+        ` | setPiece ${this.setPiece ? `${this.setPiece.def.id}:${this.setPiece.stage}${this.setPiece.done ? ':done' : ''}` : 'none'}` +
         `\nE ${eList}` +
         (seg ? `\nsegHP pending ${seg.pending.length} spawned ${seg.spawned.length}` : '');
     }
@@ -5737,6 +6507,1542 @@ export class PlayScene extends Phaser.Scene {
     }
   }
 
+  /* ====================================================================== *
+   *  RELIC WEAPONS (Phase 1) — pickups shared by hero and enemies
+   * ====================================================================== */
+
+  private spawnWeaponPickup(
+    x: number,
+    y: number,
+    id: WeaponId,
+    vx = 0,
+    vy = -220,
+    heroLock = 0,
+    enemyLock = 0,
+  ): void {
+    if (this.weaponPickups.length >= 6) {
+      const old = this.weaponPickups.shift();
+      if (old) this.removeWeaponPickup(old);
+    }
+    const pk = new WeaponPickup(this, x, y, id, vx, vy, heroLock, enemyLock);
+    pk.collider = this.physics.add.collider(pk, this.solids);
+    this.weaponPickups.push(pk);
+    const def = WEAPON_BY_ID[id];
+    fxRing(this, this.fxGroup, x, y, 8, 44, def.color, 4, 260, 0.9);
+    fxFlash(this, this.fxGroup, x, y, def.color, 0.6, 1.8, 240, 0.8);
+  }
+
+  private removeWeaponPickup(pk: WeaponPickup): void {
+    pk.collider?.destroy();
+    pk.collider = undefined;
+    this.weaponPickupColliders.delete(pk);
+    pk.destroyPickup();
+  }
+
+  private clearWeaponPickups(): void {
+    for (const pk of this.weaponPickups) {
+      pk.collider?.destroy();
+      pk.collider = undefined;
+      pk.destroy();
+    }
+    this.weaponPickups = [];
+    this.weaponPickupColliders.clear();
+  }
+
+  private updateWeaponPickups(dt: number): void {
+    const p = this.player;
+    for (let i = this.weaponPickups.length - 1; i >= 0; i--) {
+      const pk = this.weaponPickups[i];
+      const gone = pk.updatePickup(dt);
+      if (gone || pk.dead) {
+        this.weaponPickups.splice(i, 1);
+        this.removeWeaponPickup(pk);
+        continue;
+      }
+      // Hero auto-pickup: walking over while armed swaps (old pops back out).
+      if (
+        pk.heroLock <= 0 &&
+        Math.abs(p.x - pk.x) < 42 &&
+        Math.abs(p.y - pk.y) < 78
+      ) {
+        const incoming = pk.weaponId;
+        const old = p.weaponId;
+        if (old === incoming && p.weaponHits >= WEAPON_BY_ID[incoming].maxHits) {
+          continue;
+        }
+        const px = pk.x;
+        const py = pk.y;
+        this.weaponPickups.splice(i, 1);
+        this.removeWeaponPickup(pk);
+        if (old) {
+          const away = Math.sign(px - p.x) || -p.facingDir;
+          this.spawnWeaponPickup(px, py - 16, old, away * 150, -300, 1.2, 0.35);
+        }
+        p.equipWeapon(incoming);
+        p.weaponInfinite = this.director?.weaponInfinite ?? false;
+        if (p.weaponInfinite) p.weaponLife = WEAPON_BY_ID[incoming].life;
+        const def = WEAPON_BY_ID[incoming];
+        this.floatingText(p.x, p.y - 100, `${def.name.toUpperCase()} READY`, def.css);
+        sound.ui();
+        fxRing(this, this.fxGroup, px, py, 10, 64, def.color, 4, 260, 0.9);
+        fxBurst(this, this.fxGroup, px, py, def.color, 8, 46, 0.4);
+        this.lastWeaponId = incoming;
+        this.lastWeaponSerial = p.weaponSerial;
+        this.lastWeaponHud = '';
+        this.updateWeaponHud();
+        continue;
+      }
+      // Enemies grab an unclaimed relic off the ground (max one per frame).
+      if (pk.enemyLock <= 0) {
+        for (const e of [...this.waves.enemies]) {
+          if (e.dead || e.weaponId || !e.canWieldWeapon()) continue;
+          if (Math.abs(e.x - pk.x) > 36 || Math.abs(e.y - pk.y) > 86) continue;
+          e.giveWeapon(pk.weaponId);
+          const def = WEAPON_BY_ID[pk.weaponId];
+          this.floatingText(e.x, e.y - 86, 'ARMED', def.css);
+          fxRing(this, this.fxGroup, pk.x, pk.y, 8, 54, def.color, 3, 240, 0.9);
+          this.weaponPickups.splice(i, 1);
+          this.removeWeaponPickup(pk);
+          break;
+        }
+      }
+    }
+  }
+
+  /** Weapon durability exhausted or timer ran out: break FX + HUD refresh. */
+  private syncWeaponState(): void {
+    const p = this.player;
+    if (p.weaponSerial === this.lastWeaponSerial) return;
+    const prevId = this.lastWeaponId;
+    this.lastWeaponSerial = p.weaponSerial;
+    this.lastWeaponId = p.weaponId;
+    if (prevId && !p.weaponId) {
+      const def = WEAPON_BY_ID[prevId];
+      fxBurst(this, this.fxGroup, p.x, p.y - 24, def.color, 12, 70, 0.5, 380);
+      fxRing(this, this.fxGroup, p.x, p.y - 24, 14, 74, def.color, 4, 280, 0.9);
+      this.floatingText(p.x, p.y - 98, `${def.name.toUpperCase()} BROKE`, def.css);
+      sound.clang();
+      this.cameras.main.shake(70, 0.0025);
+    }
+    this.lastWeaponHud = '';
+    this.updateWeaponHud();
+  }
+
+  private updateWeaponHud(): void {
+    const el = this.weaponHudEl;
+    if (!el) return;
+    const p = this.player;
+    const id = p.weaponId;
+    if (!id) {
+      if (!el.classList.contains('hidden')) el.classList.add('hidden');
+      this.lastWeaponHud = '';
+      return;
+    }
+    const def = WEAPON_BY_ID[id];
+    const inf = p.weaponInfinite || (this.director?.weaponInfinite ?? false);
+    const hits = inf ? '9' : String(Math.max(0, p.weaponHits));
+    const key = `${id}:${inf ? 'inf' : p.weaponHits}:${inf ? 0 : Math.ceil(p.weaponLife)}`;
+    if (key === this.lastWeaponHud) return;
+    this.lastWeaponHud = key;
+    el.classList.remove('hidden');
+    if (this.weaponNameEl) {
+      this.weaponNameEl.textContent = inf
+        ? `${def.name.toUpperCase()} · OVERDRIVE`
+        : def.name.toUpperCase();
+      this.weaponNameEl.style.color = def.css;
+    }
+    if (this.weaponPipsEl) {
+      this.weaponPipsEl.textContent = inf
+        ? 'INFINITE RELIC'
+        : `${hits} HITS · ${Math.max(0, Math.ceil(p.weaponLife))}s`;
+    }
+    if (this.weaponIcoEl) this.weaponIcoEl.style.color = def.css;
+    el.classList.toggle('low', !inf && p.weaponHits <= 3);
+  }
+
+  /** Beastly grasp: one melee copy of `takeHit` for weapon breaking / death hooks. */
+  onEnemySpawned(e: Enemy): void {
+    if (!this.director || !this.waves) return;
+    if (e.kind === 'boss') return;
+    if (this.frenzyEventT > 0) e.setFrenzy(1.35);
+    if (this.evRun?.id === 'frenzy') e.setFrenzy(1.35);
+    if (e.dead || e.weaponId || !e.canWieldWeapon()) return;
+    const lv = this.director.level;
+    const cap = lv >= 8 ? 3 : lv >= 4 ? 2 : lv >= 2 ? 1 : 0;
+    if (cap <= 0) return;
+    const armed = this.waves.enemies.reduce(
+      (n, x) => n + (!x.dead && x.weaponId ? 1 : 0),
+      0,
+    );
+    if (armed >= cap) return;
+    const chance = e.kind === 'brawler' ? 0.3 : e.kind === 'brute' ? 0.5 : 0.46;
+    if (Math.random() > chance) return;
+    e.giveWeapon(randomWeaponId(this.player.weaponId));
+    const wid = e.weaponId as WeaponId | null;
+    if (!wid) return;
+    const def = WEAPON_BY_ID[wid];
+    fxRing(this, this.fxGroup, e.x, e.y - 24, 10, 62, def.color, 3, 320, 0.8);
+    fxFlash(this, this.fxGroup, e.x, e.y - 24, def.color, 0.3, 1.0, 260, 0.6);
+  }
+
+  /** Enemy relic swing / slam / throw / drop / break FX from Enemy AI. */
+  private onEnemyWeaponFx(
+    e: Enemy,
+    event: 'windup' | 'swing' | 'slam' | 'throw' | 'drop' | 'break',
+    weaponId: WeaponId,
+    dir: number,
+  ): void {
+    const def = WEAPON_BY_ID[weaponId];
+    const cx = e.x;
+    const cy = e.y - 26;
+    if (event === 'windup') {
+      fxFlash(this, this.fxGroup, cx + dir * 22, cy, def.color, 0.3, 1.0, 300, 0.7);
+      fxRing(this, this.fxGroup, cx + dir * 22, cy, 6, 34, def.color, 3, 320, 0.8);
+      return;
+    }
+    if (event === 'swing') {
+      const r = weaponId === 'katana' ? 70 : weaponId === 'maul' ? 82 : 88;
+      const w = weaponId === 'maul' ? 9 : 6;
+      if (dir >= 0) {
+        fxArc(this, this.fxGroup, cx + 8, cy, r, -1.15, 0.95, def.color, w, 210, 22, false);
+      } else {
+        fxArc(this, this.fxGroup, cx - 8, cy, r, Math.PI - 0.95, Math.PI + 1.15, def.color, w, 210, 22, false);
+      }
+      fxFlash(this, this.fxGroup, cx + dir * 46, cy, def.color, 0.4, 1.2, 180, 0.7);
+      sound.swing();
+      return;
+    }
+    if (event === 'slam') {
+      const gy = this.groundTopAt(cx);
+      const r = weaponId === 'maul' ? 120 : 84;
+      fxRing(this, this.fxGroup, cx + dir * 30, gy - 6, 10, r, def.color, 5, 300, 0.95, 0.32);
+      fxRing(this, this.fxGroup, cx + dir * 30, gy - 6, 6, r * 0.6, 0xffffff, 3, 220, 0.8, 0.32);
+      fxBurst(this, this.fxGroup, cx + dir * 30, gy - 10, def.color, 8, 64, 0.45, 300);
+      this.dust.explode(8, cx + dir * 30, gy - 4);
+      this.cameras.main.shake(110, 0.004);
+      sound.hammer();
+      return;
+    }
+    if (event === 'throw') {
+      fxFlash(this, this.fxGroup, cx + dir * 26, cy, def.color, 0.4, 1.2, 200, 0.8);
+      sound.swing();
+      return;
+    }
+    if (event === 'drop') {
+      this.spawnWeaponPickup(cx, cy, weaponId, dir * 90, -240, 0.15, 1.15);
+      this.floatingText(cx, cy - 54, 'DISARMED!', def.css);
+      return;
+    }
+    // break
+    fxBurst(this, this.fxGroup, cx + dir * 20, cy, def.color, 10, 58, 0.45, 340);
+    fxRing(this, this.fxGroup, cx + dir * 20, cy, 8, 52, def.color, 3, 260, 0.9);
+    this.floatingText(cx, cy - 54, 'RELIC SHATTERED', def.css);
+    sound.clang();
+  }
+
+  private spawnEnemyShot(
+    kind: 'disc' | 'crescent',
+    x: number,
+    y: number,
+    dir: number,
+    owner: Enemy,
+    weaponId: WeaponId,
+  ): void {
+    const def = WEAPON_BY_ID[weaponId];
+    const img =
+      kind === 'disc'
+        ? this.add.image(x, y, 'wp-chakram').setDepth(7).setScale(0.74)
+        : this.add
+            .image(x, y, 'slash')
+            .setDepth(7)
+            .setScale(0.46)
+            .setTint(def.color)
+            .setBlendMode(Phaser.BlendModes.ADD)
+            .setFlipX(dir < 0);
+    const shot: EnemyShot = {
+      kind,
+      img,
+      owner,
+      weaponId,
+      x,
+      y,
+      dir,
+      speed: kind === 'disc' ? 520 : 640,
+      range: kind === 'disc' ? 340 : 560,
+      travelled: 0,
+      dmg: owner.shotDmg * (kind === 'disc' ? 1 : 0.85),
+      heavy: kind === 'disc',
+      t: kind === 'disc' ? 4.6 : 2.2,
+      pass: 0,
+      lastHitId: -1,
+      returning: false,
+      dead: false,
+    };
+    this.enemyShots.push(shot);
+    fxFlash(this, this.fxGroup, x, y, def.color, 0.4, 1.1, 180, 0.7);
+  }
+
+  private clearEnemyShots(): void {
+    for (const s of this.enemyShots) s.img.destroy();
+    this.enemyShots = [];
+  }
+
+  private updateEnemyShots(dt: number): void {
+    const p = this.player;
+    for (let i = this.enemyShots.length - 1; i >= 0; i--) {
+      const s = this.enemyShots[i];
+      s.t -= dt;
+      if (s.kind === 'disc') {
+        if (!s.returning) {
+          s.x += s.dir * s.speed * dt;
+          s.travelled += s.speed * dt;
+          if (s.travelled >= s.range) {
+            s.returning = true;
+            s.pass++;
+          }
+        } else {
+          const dx = s.owner.x - s.x;
+          const dy = s.owner.y - 24 - s.y;
+          const d = Math.hypot(dx, dy) || 1;
+          s.x += (dx / d) * s.speed * 1.2 * dt;
+          s.y += (dy / d) * s.speed * 1.2 * dt;
+          if (d < 30 || s.owner.dead || s.owner.weaponId !== s.weaponId) s.dead = true;
+        }
+        s.img.setPosition(s.x, s.y).setAngle(s.img.angle + (s.returning ? -1000 : 1000) * dt);
+      } else {
+        s.x += s.dir * s.speed * dt;
+        s.travelled += s.speed * dt;
+        s.img.setPosition(s.x, s.y).setAlpha(Math.max(0.3, 1 - s.travelled / s.range));
+        if (s.travelled >= s.range) s.dead = true;
+      }
+      if (
+        !s.dead &&
+        s.lastHitId !== s.pass &&
+        !p.isInvulnerable() &&
+        Math.abs(p.x - s.x) < 28 &&
+        Math.abs(p.y - 30 - s.y) < 54
+      ) {
+        s.lastHitId = s.pass;
+        const dmg = Math.max(4, Math.round(s.dmg));
+        p.hurt(dmg, s.x - s.dir * 22);
+        this.sparksHurt.explode(8, s.x, s.y);
+        this.cameras.main.shake(90, 0.003);
+        if (s.kind === 'crescent') s.dead = true;
+      }
+      if (s.x < -60 || s.x > ARENA_W + 60 || s.y < -120 || s.y > 780) s.dead = true;
+      if (s.dead || s.t <= 0) {
+        s.img.destroy();
+        this.enemyShots.splice(i, 1);
+      }
+    }
+  }
+
+  /** Weapon-specific swing art + projectile spawns (called once per swing). */
+  private spawnWeaponSwingFx(def: WeaponDef, sw: WeaponSwing, dir: number): void {
+    const p = this.player;
+    const heavy = !!sw.heavy;
+    const ang = dir > 0 ? 0 : Math.PI;
+    const px = p.x;
+    const py = p.y - 26;
+    // Each swing spends one point of durability (break resolves at swing end).
+    if (p.weaponHits > 0) p.weaponHits = Math.max(0, p.weaponHits - 1);
+
+    if (sw.strike === 'throw') {
+      const dmg = this.meleeDamage(sw.dmg);
+      this.firePowerBolt(ang, {
+        dmg,
+        speed: 760,
+        tint: def.color,
+        boomerang: true,
+        range: sw.returnRange ?? 420,
+        returnDmg: this.meleeDamage(sw.returnDmg ?? Math.round(sw.dmg * 0.8)),
+        tex: 'wp-chakram',
+        scale: 0.52,
+        heavy: true,
+        tag: 'weapon-chakram',
+        trail: def.color,
+      });
+      fxRing(this, this.fxGroup, px + dir * 30, py, 8, 46, def.color, 4, 220, 0.9);
+      fxFlash(this, this.fxGroup, px + dir * 30, py, def.color, 0.4, 1.2, 180, 0.7);
+      sound.swing();
+    } else if (sw.strike === 'thrust') {
+      const reach = sw.range;
+      fxLine(
+        this,
+        this.fxGroup,
+        px + dir * 26,
+        py,
+        px + dir * reach,
+        py,
+        def.color,
+        heavy ? 12 : 7,
+        heavy ? 240 : 170,
+        0,
+      );
+      fxArc(
+        this,
+        this.fxGroup,
+        px + dir * 12,
+        py,
+        46,
+        dir > 0 ? -0.7 : Math.PI - 0.7,
+        dir > 0 ? 0.7 : Math.PI + 0.7,
+        0xffffff,
+        5,
+        160,
+        26,
+      );
+      fxFlash(this, this.fxGroup, px + dir * 64, py, def.color, 0.5, 1.5, 200, 0.8);
+      if (heavy) {
+        fxZap(this, this.fxGroup, px - dir * 140, py + 12, px, py, def.color, 6, 200, 12);
+        fxBurst(this, this.fxGroup, px + dir * 40, py, def.color, 10, 80, 0.5, 280);
+        this.cameras.main.shake(110, 0.004);
+        sound.bolt();
+      } else {
+        sound.swing();
+      }
+    } else if (sw.strike === 'slam') {
+      const reach = heavy ? 104 : 52;
+      fxArc(
+        this,
+        this.fxGroup,
+        px + dir * 10,
+        py - 6,
+        heavy ? 96 : 66,
+        dir > 0 ? -1.9 : Math.PI + 0.5,
+        dir > 0 ? 0.6 : Math.PI + 1.9,
+        def.color,
+        heavy ? 10 : 7,
+        heavy ? 240 : 180,
+        20,
+      );
+      fxFlash(this, this.fxGroup, px + dir * reach, py + 14, def.color, 0.5, 1.5, 220, 0.8);
+      sound.swing();
+    } else {
+      // slash
+      const r = heavy ? 84 : 70;
+      if (dir > 0) {
+        fxArc(this, this.fxGroup, px + 6, py, r, -1.15, 0.95, def.color, heavy ? 9 : 6, heavy ? 220 : 160, 26);
+      } else {
+        fxArc(this, this.fxGroup, px - 6, py, r, Math.PI - 0.95, Math.PI + 1.15, def.color, heavy ? 9 : 6, heavy ? 220 : 160, 26);
+      }
+      const slash = this.add
+        .image(px + dir * (heavy ? 54 : 44), py, 'slash')
+        .setDepth(7)
+        .setFlipX(dir < 0)
+        .setTint(def.color)
+        .setScale(heavy ? 1.35 : 0.95)
+        .setAlpha(0.92)
+        .setAngle(dir * (heavy ? -10 : 12));
+      this.fxGroup?.add(slash);
+      this.tweens.add({
+        targets: slash,
+        alpha: 0,
+        scale: heavy ? 1.9 : 1.5,
+        angle: `+=${dir * 42}`,
+        x: slash.x + dir * 46,
+        duration: heavy ? 170 : 130,
+        ease: 'Cubic.easeOut',
+        onComplete: () => slash.destroy(),
+      });
+      sound.swing();
+    }
+
+    // Katana finisher: piercing crescent wave.
+    if (sw.wave) {
+      this.firePowerBolt(ang, {
+        dmg: this.meleeDamage(sw.wave),
+        speed: 920,
+        tint: def.color,
+        tex: 'slash',
+        scale: 0.5,
+        hits: 8,
+        heavy: true,
+        range: 620,
+        tag: 'weapon-crescent',
+        trail: def.color,
+      });
+      fxRing(this, this.fxGroup, px + dir * 40, py, 10, 70, def.color, 4, 220, 0.9);
+      fxFlash(this, this.fxGroup, px + dir * 50, py, 0xffffff, 0.4, 1.3, 200, 0.8);
+    }
+
+    // Iai Storm event: every melee swing launches a crescent wave.
+    if (this.iaiStormT > 0) {
+      this.firePowerBolt(ang, {
+        dmg: this.scaled(9),
+        speed: 860,
+        tint: 0x5eeaff,
+        tex: 'slash',
+        scale: 0.42,
+        hits: 4,
+        heavy: false,
+        range: 520,
+        tag: 'iai-wave',
+        trail: 0x5eeaff,
+      });
+    }
+  }
+
+  /** Melee damage from a raw weapon/swing base value (upgrades + twists). */
+  private meleeDamage(base: number): number {
+    const mul =
+      this.dmgMult *
+      (this.director?.meleeMult ?? 1) *
+      (this.director?.dealtMult ?? 1);
+    return Math.max(1, Math.round(base * mul));
+  }
+
+  /* ====================================================================== *
+   *  CHAOS DIRECTOR — host callbacks, HUD, style/fever, twists
+   * ====================================================================== */
+
+  private makeDirectorHost(): DirectorHost {
+    return {
+      toast: (text, sub, css) => this.showToast(text, sub, css),
+      onRankUp: (rank, css) => this.onStyleRankUp(rank, css),
+      onOverdriveStart: () => this.onOverdriveStart(),
+      onOverdriveEnd: () => this.onOverdriveEnd(),
+      onEventTelegraph: (def) => this.onEventTelegraph(def),
+      onEventStart: (def) => this.onEventStart(def),
+      canRunEvent: () => this.canRunChaosEvent(),
+    };
+  }
+
+  /** Small secondary toast (director callouts that must not cover banners). */
+  private showToast(text: string, sub: string, css: string): void {
+    if (!this.ready || !this.started || this.gameOver) return;
+    const cam = this.cameras.main;
+    const t = this.add
+      .text(cam.width / 2, 138, text, {
+        fontFamily: 'system-ui, sans-serif',
+        fontSize: '24px',
+        fontStyle: 'bold',
+        color: '#ffffff',
+        stroke: css,
+        strokeThickness: 5,
+      })
+      .setOrigin(0.5)
+      .setScrollFactor(0)
+      .setDepth(61)
+      .setAlpha(0);
+    const s = this.add
+      .text(cam.width / 2, 164, sub, {
+        fontFamily: 'system-ui, sans-serif',
+        fontSize: '13px',
+        color: '#dff4ff',
+        stroke: '#04060f',
+        strokeThickness: 3,
+      })
+      .setOrigin(0.5)
+      .setScrollFactor(0)
+      .setDepth(61)
+      .setAlpha(0);
+    this.fxGroup?.add(t);
+    this.fxGroup?.add(s);
+    this.tweens.add({
+      targets: [t, s],
+      alpha: 1,
+      y: '-=10',
+      duration: 180,
+      ease: 'Cubic.easeOut',
+      onComplete: () => {
+        this.time.delayedCall(1050, () => {
+          if (!t.active || !s.active) return;
+          this.tweens.add({
+            targets: [t, s],
+            alpha: 0,
+            duration: 280,
+            onComplete: () => {
+              t.destroy();
+              s.destroy();
+            },
+          });
+        });
+      },
+    });
+  }
+
+  private onStyleRankUp(rank: string, css: string): void {
+    const d = this.director;
+    if (d && d.odActive) return;
+    this.showToast(`STYLE ${rank}`, 'STYLE RANK UP', css);
+    this.cameras.main.flash(90, 255, 255, 255, false);
+  }
+
+  private onOverdriveStart(): void {
+    const p = this.player;
+    this.showBanner('COSMIC OVERDRIVE', 'POWERS FREE · WEAPON INFINITE · 2× COINS · 7s');
+    fxRing(this, this.fxGroup, p.x, p.y - 20, 20, 420, 0xffd34d, 10, 520, 0.95);
+    fxRing(this, this.fxGroup, p.x, p.y - 20, 12, 280, 0xff5ce1, 7, 420, 0.9);
+    fxBurst(this, this.fxGroup, p.x, p.y - 20, 0xffd34d, 18, 180, 0.6, 480);
+    this.cameras.main.flash(260, 255, 225, 130, false);
+    this.cameras.main.shake(220, 0.007);
+    sound.bossPhase();
+    // Overdrive refunds any cooldown immediately so the fantasy starts now.
+    this.cds.tap = 0;
+    this.cds.hold = 0;
+    this.syncDirectorMods();
+    p.weaponLife = Math.max(p.weaponLife, 8);
+  }
+
+  private onOverdriveEnd(): void {
+    const p = this.player;
+    if (p.weaponId) p.weaponLife = Math.max(p.weaponLife, 6);
+    this.syncDirectorMods();
+    fxRing(this, this.fxGroup, p.x, p.y - 20, 120, 16, 0xffd34d, 5, 320, 0.8);
+    this.floatingText(p.x, p.y - 100, 'OVERDRIVE ENDED', '#ffd34d');
+  }
+
+  private canRunChaosEvent(): boolean {
+    if (!this.started || this.gameOver || this.paused || this.betweenLevels) return false;
+    if (this.pendingLevelUp || !this.waves) return false;
+    if (this.evRun) return false;
+    const bounds = this.waves.activeBounds();
+    if (!bounds) return true; // outside locked waves (roaming/early air) is fine
+    return true;
+  }
+
+  /** Resets per-level roguelite/director state after buildLevel. */
+  private initLevelRuntime(level: number, quiet: boolean): void {
+    this.director.beginLevel(level, quiet);
+    this.runMods = [...(this.save.runMods ?? [])];
+    this.secondWindUsed = false;
+    this.weaponKills = 0;
+    this.killsThisLevel = 0;
+    this.powerHitCount = 0;
+    this.powerSweeps = 0;
+    this.crateBreaks = 0;
+    this.weaponDropAcc = 0;
+    this.objStats = {};
+    this.objectives = this.pickObjectives();
+    this.setPiece = this.makeSetPiece(level);
+    this.levelHurtStart = this.player?.hurtCount ?? 0;
+    this.modOffered = [];
+    this.modPicked = null;
+    this.summaryText = '';
+    this.evRun = null;
+    this.lowGravEventT = 0;
+    this.frenzyEventT = 0;
+    this.iaiStormT = 0;
+    this.chaosStrikes = [];
+    this.chaosBeams = [];
+    this.fistWindup = null;
+    this.powerEcho = null;
+    this.lastChaosText = '';
+    this.lastChaosStyle = '';
+    this.lastChaosObj = '';
+    this.lastChaosEvent = '';
+    this.lastFeverPct = -1;
+    this.clearEnemyShots();
+    this.clearWeaponPickups();
+    this.lastWeaponSerial = this.player?.weaponSerial ?? 0;
+    this.lastWeaponId = this.player?.weaponId ?? null;
+    this.lastWeaponHud = '';
+    this.syncDirectorMods();
+    this.updateChaosHud(true);
+    this.updateWeaponHud();
+  }
+
+  private pickObjectives(): ObjRuntime[] {
+    const pool: ObjId[] = OBJ_ORDER.filter((id) => {
+      if (id === 'crates') return this.crates.length >= 2;
+      if (id === 'weaponKills') return this.levelIsArmedFriendly();
+      return true;
+    });
+    for (let i = pool.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [pool[i], pool[j]] = [pool[j], pool[i]];
+    }
+    return pool.slice(0, 2).map((id) => ({ def: OBJ_DEFS[id], done: false }));
+  }
+
+  private levelIsArmedFriendly(): boolean {
+    // Every level drops relics from crates and offers Weapon Drop/Armory
+    // events; keep the weapon-kill objective to levels that always have crates.
+    return this.director.level >= 2 || this.crates.length >= 2;
+  }
+
+  private makeSetPiece(level: number): SetPieceRuntime | null {
+    const def = setPieceForLevel(level);
+    if (!def) return null;
+    return {
+      def,
+      stage: 0,
+      t: 0,
+      timer: 0,
+      x0: 0,
+      x1: 0,
+      tick: 0,
+      done: false,
+      data: {},
+    };
+  }
+
+  /** Pushes Director/twist/Overdrive modifiers onto the player + world. */
+  private syncDirectorMods(): void {
+    const p = this.player;
+    const d = this.director;
+    if (!p || !d) return;
+    p.attackSpeedMul = d.attackHaste * d.meleeHaste;
+    p.dmgTakenMult = d.takenMult;
+    p.maxAirJumps = d.hasDoubleJump ? 1 : 0;
+    p.weaponInfinite = d.weaponInfinite;
+    this.magnetRadius =
+      upgradeValue('magnet', this.save.upgrades.magnet) +
+      (this.runMods.includes('coinMagnet') ? 90 : 0);
+    const lowG = d.baseLowGrav || this.lowGravEventT > 0;
+    const target = WORLD_GRAVITY * (lowG ? 0.58 : 1);
+    const g = this.physics?.world?.gravity;
+    if (g && Math.abs(g.y - target) > 1) g.y = target;
+  }
+
+  private addObjStat(key: string, n = 1): void {
+    if (n <= 0) return;
+    this.objStats[key] = (this.objStats[key] ?? 0) + n;
+    for (const o of this.objectives) {
+      if (o.done || o.def.stat !== key) continue;
+      if ((this.objStats[key] ?? 0) >= o.def.goal) {
+        o.done = true;
+        const p = this.player;
+        this.showToast(`OBJECTIVE COMPLETE · ${o.def.label.toUpperCase()}`, '+15 COINS · +100 SCORE', '#ffd34d');
+        this.grantCoins(15);
+        this.addScore(100);
+        fxRing(this, this.fxGroup, p.x, p.y - 24, 16, 120, 0xffd34d, 5, 360, 0.9);
+        sound.ui();
+      }
+    }
+  }
+
+  /** Second Wind modifier: once per level survive a lethal blow at 35% HP. */
+  private trySecondWind(): boolean {
+    if (this.secondWindUsed || !this.runMods.includes('secondWind')) return false;
+    this.secondWindUsed = true;
+    const p = this.player;
+    this.showToast('SECOND WIND', 'CHEATED DEATH · ONCE PER LEVEL', '#3dff9e');
+    const ring = fxRing(this, this.fxGroup, p.x, p.y - 20, 16, 220, 0x3dff9e, 8, 420, 0.95);
+    void ring;
+    fxBurst(this, this.fxGroup, p.x, p.y - 20, 0x8dffb8, 16, 140, 0.55, 420);
+    this.cameras.main.flash(220, 120, 255, 190, false);
+    this.cameras.main.shake(200, 0.006);
+    sound.heal();
+    return true;
+  }
+
+  /** Player took a real hit: drop style/fever, boss shockwave feedback. */
+  private onPlayerHurt(taken: number): void {
+    void taken;
+    if (this.director) this.director.onHurt(this.directorHost);
+    this.lastChaosStyle = '';
+  }
+
+  private pickRunModifiers(): void {
+    if (this.modOffered.length > 0) return;
+    const avail = MODIFIERS.filter((m) => !this.runMods.includes(m.id));
+    for (let i = avail.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [avail[i], avail[j]] = [avail[j], avail[i]];
+    }
+    this.modOffered = avail.slice(0, 3).map((m) => m.id);
+    this.modPicked = null;
+  }
+
+  /** Pick one of the offered modifier cards on the level-clear overlay. */
+  pickRunModifier(id: ModId): void {
+    if (!this.betweenLevels || this.modPicked || !this.modOffered.includes(id)) return;
+    if (this.runMods.includes(id)) return;
+    this.modPicked = id;
+    this.runMods.push(id);
+    this.save.runMods = [...this.runMods];
+    this.persistSave();
+    const def = MOD_BY_ID[id];
+    this.shopNotice = `MODIFIER EQUIPPED: ${def.name.toUpperCase()}`;
+    if (this.lcNoticeEl) {
+      this.lcNoticeEl.textContent = this.shopNotice;
+      this.lcNoticeEl.classList.remove('hidden');
+    }
+    this.renderLevelClear();
+    if (!this.trial) this.player.powerId = this.save.equipped;
+    this.applyUpgrades();
+    sound.buy();
+  }
+
+  /* ====================================================================== *
+   *  CHAOS DIRECTOR RUNTIME — events, strikes, beams, set-pieces, HUD
+   * ====================================================================== */
+
+  /** Local bests (separate optional storage) + near-miss clear summary. */
+  private recordBests(cleared: number): void {
+    const d = this.director;
+    const b = this.bests;
+    if (!b) return;
+    if (this.levelScore > b.bestScore) b.bestScore = this.levelScore;
+    if (d) {
+      const r = rankFor(d.bestStyle).r;
+      if (rankIndex(r) > rankIndex((b.bestStyle as StyleRank) || 'D')) b.bestStyle = r;
+    }
+    if (cleared > 0) {
+      if (cleared > b.bestLevel) b.bestLevel = cleared;
+      b.clears++;
+    }
+    storeBests(b);
+    if (cleared > 0 && d) {
+      const hurt = Math.max(0, this.player.hurtCount - this.levelHurtStart);
+      const rank = rankFor(d.bestStyle).r;
+      const diff = b.bestScore - this.levelScore;
+      let near: string;
+      if (this.levelScore > 0 && this.levelScore >= b.bestScore) near = 'NEW BEST SCORE!';
+      else if (diff <= Math.max(150, Math.round(b.bestScore * 0.12))) near = `${diff} SHORT OF BEST ${b.bestScore}`;
+      else near = `BEST ${b.bestScore}`;
+      this.summaryText = `STYLE ${rank} · KILLS ${this.killsThisLevel} · HITS TAKEN ${hurt} · ${near}`;
+    }
+  }
+
+  private onEventTelegraph(def: ChaosEventDef): void {
+    if (!this.ready || !this.started || this.gameOver) return;
+    this.showToast(`${def.name.toUpperCase()} INCOMING`, def.sub, def.css);
+    const p = this.player;
+    fxRing(this, this.fxGroup, p.x, p.y - 26, 16, 96, def.color, 4, 420, 0.8);
+  }
+
+  /** Director event starts: seed the per-event runtime + immediate effects. */
+  private onEventStart(def: ChaosEventDef): void {
+    if (!this.ready || !this.started || this.gameOver || this.betweenLevels) return;
+    const p = this.player;
+    const run: EvRun = {
+      id: def.id,
+      def,
+      t: def.id === 'bounty' ? 12 : def.duration,
+      tick: 0,
+      data: {},
+    };
+    this.evRun = run;
+    this.showToast(def.name.toUpperCase(), def.sub, def.css);
+    fxRing(this, this.fxGroup, p.x, p.y - 24, 18, 150, def.color, 5, 420, 0.9);
+    sound.zap();
+    const bounds = this.waves?.activeBounds?.() ?? { x0: 0, x1: ARENA_W };
+    switch (def.id) {
+      case 'lowgrav':
+        this.lowGravEventT = def.duration;
+        fxRing(this, this.fxGroup, p.x, p.y - 20, 24, 240, 0xbfa7ff, 6, 520, 0.85, 0.6);
+        break;
+      case 'frenzy':
+        this.frenzyEventT = def.duration;
+        for (const e of this.waves.enemies) {
+          if (!e.dead) e.setFrenzy(1.35);
+        }
+        break;
+      case 'iaistorm':
+        this.iaiStormT = def.duration;
+        fxArc(this, this.fxGroup, p.x, p.y - 30, 58, -1.2, 1.2, 0x5eeaff, 6, 300, 24);
+        break;
+      case 'goldrush':
+        for (let i = 0; i < 12; i++) {
+          const a = (i / 12) * Math.PI * 2;
+          this.spawnCoinAt(
+            p.x + Math.cos(a) * 34,
+            p.y - 44 + Math.sin(a) * 16,
+            Math.cos(a) * Phaser.Math.Between(120, 240),
+            -260 - Math.random() * 120,
+          );
+        }
+        break;
+      case 'meteor':
+        run.tick = 0.1;
+        break;
+      case 'laser': {
+        const dir = p.x < (bounds.x0 + bounds.x1) / 2 ? 1 : -1;
+        const w = 230;
+        const x = dir > 0 ? bounds.x0 - w / 2 : bounds.x1 + w / 2;
+        this.chaosBeams.push({
+          kind: 'laser',
+          x,
+          y: GROUND_TOP - 44,
+          vx: dir * 400,
+          t: 12,
+          w,
+          dmg: this.eventHurtDmg(16),
+          tick: 0,
+          color: 0xff5c7a,
+          delay: 0.45,
+          live: false,
+          x0: bounds.x0,
+          x1: bounds.x1,
+        });
+        break;
+      }
+      case 'giant': {
+        const gx = this.safeGroundX(
+          Phaser.Math.Clamp(p.x + (p.x < ARENA_W / 2 ? 280 : -280), 100, ARENA_W - 100),
+          60,
+        );
+        const ge = this.waves.spawnEnemy('brute', gx);
+        if (ge) {
+          ge.makeElite(3, 1.34);
+          this.floatingText(ge.x, ge.y - 118, 'GIANT ELITE', '#ff7d7d');
+          fxRing(this, this.fxGroup, ge.x, ge.y - 30, 20, 140, 0xff7d7d, 6, 440, 0.9);
+          sound.bossRoar();
+        }
+        break;
+      }
+      case 'supply': {
+        const gx = this.safeGroundX(
+          Phaser.Math.Clamp(p.x + (p.x < ARENA_W / 2 ? 240 : -240), 100, ARENA_W - 100),
+          60,
+        );
+        const pe = this.waves.spawnEnemy('brute', gx);
+        if (pe) {
+          pe.makeElite(2.2, 1.22);
+          this.supplyTarget = pe;
+          this.floatingText(pe.x, pe.y - 116, 'PIÑATA', '#ffd34d');
+          fxRing(this, this.fxGroup, pe.x, pe.y - 30, 18, 130, 0xffd34d, 6, 420, 0.9);
+        }
+        break;
+      }
+      case 'bounty': {
+        let target: Enemy | null = null;
+        let bestD = Infinity;
+        for (const e of this.waves.enemies) {
+          if (e.dead || e.kind === 'boss') continue;
+          const dd = Math.abs(e.x - p.x) + Math.abs(e.y - p.y);
+          if (dd < bestD) {
+            bestD = dd;
+            target = e;
+          }
+        }
+        if (!target) {
+          const bx = this.safeGroundX(
+            Phaser.Math.Clamp(p.x + (p.x < ARENA_W / 2 ? 200 : -200), 100, ARENA_W - 100),
+            50,
+          );
+          target = this.waves.spawnEnemy('striker', bx);
+        }
+        if (target) {
+          this.bountyTarget = target;
+          this.floatingText(target.x, target.y - 108, 'BOUNTY · 30 COINS', '#3dff9e');
+          fxRing(this, this.fxGroup, target.x, target.y - 28, 14, 110, 0x3dff9e, 5, 460, 0.9);
+        }
+        break;
+      }
+      case 'weapondrop': {
+        const wx = this.safeGroundX(
+          Phaser.Math.Clamp(p.x + p.facingDir * 130, 80, ARENA_W - 80),
+          50,
+        );
+        const wid = randomWeaponId(this.player.weaponId);
+        this.spawnWeaponPickup(wx, this.groundTopAt(wx) - 120, wid, 0, -320, 0.25, 0.5);
+        this.floatingText(wx, this.groundTopAt(wx) - 140, `${WEAPON_BY_ID[wid].name.toUpperCase()} INCOMING`, WEAPON_BY_ID[wid].css);
+        break;
+      }
+      case 'armory': {
+        const base = Phaser.Math.Clamp(p.x, 150, ARENA_W - 150);
+        const picks: WeaponId[] = [];
+        for (let i = 0; i < 3; i++) {
+          let wid = randomWeaponId(this.player.weaponId);
+          let guard = 0;
+          while (picks.includes(wid) && guard++ < 6) wid = randomWeaponId(this.player.weaponId);
+          picks.push(wid);
+        }
+        picks.forEach((wid, i) => {
+          const wx = this.safeGroundX(Phaser.Math.Clamp(base + (i - 1) * 130, 80, ARENA_W - 80), 40);
+          this.spawnWeaponPickup(wx, this.groundTopAt(wx) - 170 - i * 14, wid, (i - 1) * 40, -300, 0.25, 0.6);
+        });
+        break;
+      }
+    }
+    this.syncDirectorMods();
+    this.director?.addStyle(10, this.directorHost);
+  }
+
+  /** Event/difficulty damage scaled mildly with level. */
+  private eventHurtDmg(base: number): number {
+    const lv = this.director?.level ?? 1;
+    return Math.round(base + Math.min(18, lv * 0.8));
+  }
+
+  private resetEventTimers(): void {
+    const hadFrenzy = this.frenzyEventT > 0;
+    this.lowGravEventT = 0;
+    this.frenzyEventT = 0;
+    this.iaiStormT = 0;
+    this.bountyTarget = null;
+    if (hadFrenzy && this.waves) {
+      for (const e of this.waves.enemies) {
+        if (!e.dead) e.setFrenzy(1);
+      }
+    }
+    this.syncDirectorMods();
+  }
+
+  private updateDirector(dtSec: number): void {
+    const d = this.director;
+    if (!d) return;
+    d.update(dtSec, this.directorHost);
+    if (d.odActive !== this.odWasActive) {
+      this.odWasActive = d.odActive;
+      if (d.odActive) {
+        this.cds.tap = 0;
+        this.cds.hold = 0;
+      }
+      this.syncDirectorMods();
+    }
+    // Fever cools while idle outside Overdrive.
+    if (!d.odActive && d.styleIdle > 4 && d.fever > 0) {
+      d.fever = Math.max(0, d.fever - 3.2 * dtSec);
+    }
+    // Keep twist multipliers (haste / air jump / gravity / taken dmg) in sync.
+    this.syncDirectorMods();
+  }
+
+  private updateEvRun(dtSec: number): void {
+    const r = this.evRun;
+    if (!r) {
+      if (this.lowGravEventT > 0 || this.frenzyEventT > 0 || this.iaiStormT > 0) {
+        this.resetEventTimers();
+      }
+      return;
+    }
+    r.t -= dtSec;
+    const t = Math.max(0, r.t);
+    const lowBefore = this.lowGravEventT > 0;
+    this.lowGravEventT = r.id === 'lowgrav' ? t : 0;
+    this.iaiStormT = r.id === 'iaistorm' ? t : 0;
+    const frenzyNow = r.id === 'frenzy' ? t : 0;
+    this.frenzyEventT = frenzyNow;
+    if (r.id === 'lowgrav' && !lowBefore) this.syncDirectorMods();
+    if (r.id === 'meteor') {
+      r.tick -= dtSec;
+      if (r.tick <= 0) {
+        r.tick = 0.17;
+        this.spawnMeteorStrike();
+      }
+    }
+    if (r.id === 'bounty' && (!this.bountyTarget || this.bountyTarget.dead)) {
+      r.t = 0;
+    }
+    if (r.t <= 0) {
+      this.evRun = null;
+      this.resetEventTimers();
+      this.showToast(`${r.def.name.toUpperCase()} ENDED`, '', r.def.css);
+    }
+  }
+
+  private spawnMeteorStrike(): void {
+    const p = this.player;
+    const alive = this.waves.enemies.filter((e) => !e.dead);
+    let tx = p.x + Phaser.Math.Between(-260, 260);
+    if (alive.length > 0 && Math.random() < 0.58) {
+      const e = alive[Math.floor(Math.random() * alive.length)];
+      tx = e.x + Phaser.Math.Between(-50, 50);
+    }
+    tx = Phaser.Math.Clamp(tx, 44, ARENA_W - 44);
+    if (!this.hasGroundAt(tx)) tx = this.safeGroundX(tx, 36);
+    const gy = this.groundTopAt(tx);
+    this.chaosStrikes.push({
+      x: tx,
+      y: gy - 8,
+      r: 78,
+      t: 0.85,
+      delay: 0.85,
+      every: 0,
+      left: 0,
+      dmg: this.eventHurtDmg(14),
+      color: 0xff8a3d,
+      kind: 'meteor',
+      hitEnemies: true,
+      hitPlayer: true,
+      heavy: true,
+      life: 0.85,
+    });
+  }
+
+  private resolveStrikeImpact(s: StrikeRuntime): void {
+    const p = this.player;
+    const isPower = s.kind === 'static' || s.kind === 'fire' || s.kind === 'shard';
+    if (s.kind === 'meteor') {
+      fxRing(this, this.fxGroup, s.x, s.y, 12, s.r * 1.3, s.color, 7, 320, 0.95, 0.4);
+      fxColumn(this, this.fxGroup, s.x, s.y - 210, s.y + 6, s.color, 46, 240);
+      fxFlash(this, this.fxGroup, s.x, s.y - 10, 0xffe14d, 0.5, 2.0, 200, 0.85);
+      fxBurst(this, this.fxGroup, s.x, s.y - 10, 0xffb347, 12, 88, 0.5, 320);
+      this.dust.explode(10, s.x, s.y);
+      sound.hammer();
+      this.cameras.main.shake(110, 0.004);
+    } else if (s.kind === 'quake') {
+      fxRing(this, this.fxGroup, s.x, s.y, 10, s.r * 1.25, s.color, 6, 300, 0.9, 0.5);
+      fxColumn(this, this.fxGroup, s.x, s.y - 170, s.y + 6, s.color, 44, 220);
+      fxBurst(this, this.fxGroup, s.x, s.y - 8, s.color, 9, 70, 0.45, 280);
+      this.dust.explode(9, s.x, s.y);
+      sound.clang();
+      this.cameras.main.shake(100, 0.004);
+    } else if (s.kind === 'fire') {
+      fxRing(this, this.fxGroup, s.x, s.y, 6, s.r, 0xff8a3d, 4, 240, 0.8, 0.4);
+      fxBurst(this, this.fxGroup, s.x, s.y - 10, 0xff8a3d, 6, 46, 0.4, 240);
+    } else if (s.kind === 'static') {
+      fxRing(this, this.fxGroup, s.x, s.y, 6, s.r, 0x5eeaff, 3, 200, 0.85, 0.5);
+      fxZap(this, this.fxGroup, s.x, s.y - 80, s.x + Phaser.Math.Between(-24, 24), s.y, 0x5eeaff, 4, 160, 10);
+    } else {
+      fxBurst(this, this.fxGroup, s.x, s.y - 10, s.color, 5, 36, 0.35, 200);
+    }
+    if (s.hitEnemies) {
+      for (const e of [...this.waves.enemies]) {
+        if (e.dead) continue;
+        if (Math.abs(e.x - s.x) > s.r + e.halfWidth || Math.abs(e.y - s.y) > 160) continue;
+        const dir = Math.sign(e.x - s.x) || (s.x < p.x ? 1 : -1);
+        if (isPower) this.dealPowerDamage(e, s.dmg, dir, s.heavy, 3);
+        else this.dealDamage(e, s.dmg, dir, s.heavy);
+      }
+    }
+    if (s.hitPlayer && !p.isInvulnerable()) {
+      if (Math.abs(p.x - s.x) <= s.r && Math.abs(p.y - s.y) < 160) {
+        p.hurt(s.dmg, s.x);
+      }
+    }
+  }
+
+  private updateChaosStrikes(dtSec: number): void {
+    for (let i = this.chaosStrikes.length - 1; i >= 0; i--) {
+      const s = this.chaosStrikes[i];
+      s.t -= dtSec;
+      if (s.t > 0) continue;
+      this.resolveStrikeImpact(s);
+      if (s.every > 0 && s.left > 0) {
+        s.left--;
+        s.t = s.every;
+      } else {
+        this.chaosStrikes.splice(i, 1);
+      }
+    }
+  }
+
+  private updateChaosBeams(dtSec: number): void {
+    const p = this.player;
+    for (let i = this.chaosBeams.length - 1; i >= 0; i--) {
+      const b = this.chaosBeams[i];
+      if (!b.live) {
+        if (b.delay && b.delay > 0) {
+          b.delay -= dtSec;
+          if (b.delay <= 0) {
+            b.delay = 0;
+            b.live = true;
+            sound.zap();
+          }
+        } else {
+          b.live = true;
+        }
+      }
+      if (b.live) {
+        b.t -= dtSec;
+        b.x += b.vx * dtSec;
+      }
+      b.tick = Math.max(0, b.tick - dtSec);
+      const gy = this.groundTopAt(Phaser.Math.Clamp(b.x, 20, ARENA_W - 20));
+      const by = b.kind === 'rail' ? gy - 40 : gy - 44;
+      const half = b.w / 2;
+      if (
+        b.live &&
+        b.tick <= 0 &&
+        !p.isInvulnerable() &&
+        Math.abs(p.x - b.x) < half + 10 &&
+        Math.abs(p.y - 30 - by) < (b.kind === 'rail' ? 34 : 28)
+      ) {
+        p.hurt(b.dmg, b.x - Math.sign(b.vx) * 30);
+        b.tick = 0.75;
+        this.sparksHurt.explode(8, p.x, p.y - 30);
+        this.cameras.main.shake(110, 0.004);
+      }
+      const minX = (b.x0 ?? -200) - half - 80;
+      const maxX = (b.x1 ?? ARENA_W + 200) + half + 80;
+      if (b.t <= 0 || b.x < minX || b.x > maxX) {
+        this.chaosBeams.splice(i, 1);
+      }
+    }
+  }
+
+  private updateSetPiece(dtSec: number): void {
+    const sp = this.setPiece;
+    if (!sp || sp.done) return;
+    if (!this.started || this.gameOver || this.paused || this.betweenLevels || this.pendingLevelUp) return;
+    const p = this.player;
+    const level = this.director?.level ?? 1;
+    if (sp.def.id === 'bridgeCollapse') {
+      sp.t += dtSec;
+      if (sp.t < 2.4) return;
+      sp.timer -= dtSec;
+      if (sp.timer <= 0 && sp.stage < 10) {
+        sp.timer = 1.25;
+        sp.stage++;
+        const x = Phaser.Math.Clamp(p.x - p.facingDir * 145, 44, ARENA_W - 44);
+        if (this.hasGroundAt(x)) {
+          const gy = this.groundTopAt(x);
+          this.chaosStrikes.push({
+            x,
+            y: gy - 8,
+            r: 66,
+            t: 0.95,
+            delay: 0.95,
+            every: 0,
+            left: 0,
+            dmg: this.eventHurtDmg(15),
+            color: 0xff8a3d,
+            kind: 'quake',
+            hitEnemies: true,
+            hitPlayer: true,
+            heavy: true,
+            life: 0.95,
+          });
+        }
+      }
+      if (sp.stage >= 10 && !this.chaosStrikes.some((s) => s.kind === 'quake')) {
+        sp.done = true;
+      }
+      return;
+    }
+    if (sp.def.id === 'railSiege') {
+      sp.t += dtSec;
+      if (sp.t < 2) return;
+      const bounds = this.waves?.activeBounds?.();
+      if (!bounds) return;
+      sp.timer -= dtSec;
+      if (sp.timer <= 0 && sp.stage < 4) {
+        sp.timer = 4.3;
+        sp.stage++;
+        const dir = sp.data.dir ?? (p.x < (bounds.x0 + bounds.x1) / 2 ? 1 : -1);
+        sp.data.dir = -dir;
+        const w = 250;
+        const x = dir > 0 ? bounds.x0 - w / 2 - 20 : bounds.x1 + w / 2 + 20;
+        this.chaosBeams.push({
+          kind: 'rail',
+          x,
+          y: GROUND_TOP - 40,
+          vx: dir * 300,
+          t: 12,
+          w,
+          dmg: this.eventHurtDmg(13),
+          tick: 0,
+          color: 0x5eeaff,
+          delay: 0.9,
+          live: false,
+          x0: bounds.x0,
+          x1: bounds.x1,
+        });
+        this.showToast('RAIL CANNON', 'JUMP THE BEAM', '#5eeaff');
+      }
+      if (sp.stage >= 4 && !this.chaosBeams.some((b) => b.kind === 'rail')) {
+        sp.done = true;
+      }
+      return;
+    }
+    if (sp.def.id === 'lastStand') {
+      if (sp.stage === 0) {
+        if (!this.waves?.activeBounds?.()) return;
+        sp.stage = 1;
+        sp.t = 45;
+        sp.timer = 0;
+        sp.data.ticks = 0;
+        this.showBanner('LAST STAND', 'SURVIVE 45 SECONDS FOR A COIN BONUS');
+      }
+      sp.t -= dtSec;
+      sp.timer -= dtSec;
+      if (sp.timer <= 0 && sp.t > 0) {
+        sp.timer = 2.5;
+        const bounds = this.waves.activeBounds();
+        const alive = this.waves.enemies.reduce((n, e) => n + (!e.dead ? 1 : 0), 0);
+        if (bounds && alive < 11) {
+          sp.data.ticks = (sp.data.ticks ?? 0) + 1;
+          const kinds = ['brawler', 'brawler', 'striker', 'caster', 'brute'] as const;
+          const idx = Math.min(kinds.length - 1, Math.floor((level - 9) / 2) + Math.floor(Math.random() * 3));
+          const side = sp.data.ticks % 2 === 0 ? -1 : 1;
+          const tx = Phaser.Math.Clamp(p.x + side * Phaser.Math.Between(240, 360), bounds.x0 + 50, bounds.x1 - 50);
+          const sx = this.safeGroundX(tx, 30);
+          const e = this.waves.spawnEnemy(kinds[idx], sx);
+          if (e) {
+            fxRing(this, this.fxGroup, e.x, e.y - 26, 10, 52, 0xff5c7a, 4, 260, 0.85);
+            fxFlash(this, this.fxGroup, e.x, e.y - 26, 0xff5c7a, 0.3, 1.2, 200, 0.7);
+          }
+        }
+      }
+      if (sp.t <= 0) {
+        sp.done = true;
+        const bonus = 80 + (level - 9) * 6;
+        this.grantCoins(bonus);
+        this.addScore(300);
+        this.showToast('LAST STAND SURVIVED', `+${bonus} COINS · +300 SCORE`, '#3dff9e');
+        fxRing(this, this.fxGroup, p.x, p.y - 24, 20, 260, 0x3dff9e, 8, 520, 0.95);
+        fxBurst(this, this.fxGroup, p.x, p.y - 24, 0x8dffb8, 16, 150, 0.55, 420);
+        sound.heal();
+      }
+      return;
+    }
+    if (sp.def.id === 'twistedRematch') {
+      if (sp.stage === 0) {
+        sp.stage = 1;
+        sp.timer = 2.6;
+        this.showBanner('TWISTED REMATCH', 'AN ELITE MINI-BOSS RETURNS — ARMED');
+      }
+      if (sp.stage === 1) {
+        sp.timer -= dtSec;
+        if (sp.timer <= 0 && !this.twistBoss) {
+          sp.stage = 2;
+          const side = p.x < ARENA_W / 2 ? 1 : -1;
+          const x = this.safeGroundX(Phaser.Math.Clamp(p.x + side * 320, 120, ARENA_W - 120), 60);
+          const b = this.waves.spawnEnemy('boss', x);
+          if (b) {
+            b.makeElite(1.4, 1.06);
+            const wid = randomWeaponId(this.player.weaponId);
+            b.giveWeapon(wid);
+            this.twistBoss = b;
+            const wd = WEAPON_BY_ID[wid];
+            this.floatingText(b.x, b.y - 120, `TWISTED REMATCH · ${wd.name.toUpperCase()}`, wd.css);
+            fxRing(this, this.fxGroup, b.x, b.y - 30, 20, 160, 0xff5ce1, 8, 520, 0.95);
+            sound.bossRoar();
+          }
+        }
+      }
+    }
+  }
+
+  private updateChaosWorld(dtSec: number): void {
+    this.updateEvRun(dtSec);
+    this.updateChaosStrikes(dtSec);
+    this.updateChaosBeams(dtSec);
+    this.updateSetPiece(dtSec);
+  }
+
+  /** World-space Chaos overlays: telegraphs, beams and style auras. */
+  private drawChaosFx(): void {
+    const g = this.chaosFxG;
+    const aura = this.chaosAuraG;
+    if (!g || !aura) return;
+    g.clear();
+    aura.clear();
+    if (!this.started || this.gameOver) return;
+    const now = this.time.now;
+    for (const s of this.chaosStrikes) {
+      const total = Math.max(0.02, s.delay || 0.8);
+      const prog = Phaser.Math.Clamp(1 - s.t / total, 0, 1);
+      if (s.kind === 'meteor' || s.kind === 'quake') {
+        const w = s.r * 2 * (1.12 - 0.22 * prog);
+        g.lineStyle(3, s.color, 0.45 + 0.4 * Math.abs(Math.sin(now * 0.018)));
+        g.strokeEllipse(s.x, s.y, w, w * 0.5);
+        g.fillStyle(s.color, 0.06 + prog * 0.14);
+        g.fillEllipse(s.x, s.y, s.r * 2 * Math.max(0.15, prog), s.r * Math.max(0.15, prog));
+        if (s.kind === 'meteor' && prog > 0.3) {
+          g.lineStyle(4, s.color, 0.85);
+          g.lineBetween(s.x + (1 - prog) * 150, s.y - (1 - prog) * 520, s.x, s.y - 4);
+          g.lineStyle(2, 0xffe14d, 0.8);
+          g.lineBetween(s.x + (1 - prog) * 150, s.y - (1 - prog) * 520, s.x, s.y - 4);
+        }
+      } else {
+        g.lineStyle(2, s.color, 0.42 + 0.22 * Math.abs(Math.sin(now * 0.02 + s.x)));
+        g.strokeEllipse(s.x, s.y, s.r * 2, s.r);
+        g.fillStyle(s.color, 0.07);
+        g.fillEllipse(s.x, s.y, s.r * 2, s.r);
+      }
+    }
+    for (const b of this.chaosBeams) {
+      const gy = this.groundTopAt(Phaser.Math.Clamp(b.x, 20, ARENA_W - 20));
+      const by = b.kind === 'rail' ? gy - 40 : gy - 44;
+      const half = b.w / 2;
+      if (!b.live) {
+        const bl = 0.35 + 0.35 * Math.abs(Math.sin(now * 0.022));
+        g.lineStyle(2, b.color, bl);
+        g.strokeRect(b.x - half, by - 22, b.w, 44);
+        g.fillStyle(b.color, 0.07);
+        g.fillRect(b.x - half, by - 22, b.w, 44);
+      } else {
+        g.fillStyle(b.color, 0.25);
+        g.fillRect(b.x - half, by - 20, b.w, 40);
+        g.fillStyle(b.color, 0.85);
+        g.fillRect(b.x - half, by - 9 + Math.sin(now * 0.05) * 2, b.w, 18);
+        g.fillStyle(0xffffff, 0.9);
+        g.fillRect(b.x - half, by - 3, b.w, 6);
+      }
+    }
+    const p = this.player;
+    const d = this.director;
+    if (!p || !d) return;
+    const pulse = 0.5 + 0.5 * Math.sin(now * 0.008);
+    if (d.odActive) {
+      aura.lineStyle(4, 0xffd34d, 0.5 + pulse * 0.3);
+      aura.strokeCircle(p.x, p.y - 26, 42 + pulse * 8);
+      aura.lineStyle(2, 0xff5ce1, 0.5);
+      aura.strokeCircle(p.x, p.y - 26, 56 + pulse * 10);
+    } else {
+      const ri = rankIndex(d.rank);
+      if (ri >= 2) {
+        const col = Phaser.Display.Color.HexStringToColor(d.rankDef.css).color;
+        aura.lineStyle(3, col, 0.2 + ri * 0.08);
+        aura.strokeCircle(p.x, p.y - 26, 38 + ri * 3);
+      }
+    }
+    if (this.iaiStormT > 0) {
+      aura.lineStyle(2, 0x5eeaff, 0.5 + 0.3 * Math.sin(now * 0.03));
+      for (let i = 0; i < 3; i++) {
+        const sx = p.x + Math.sin(now * 0.006 + i * 2.1) * 30;
+        aura.lineBetween(sx, p.y - 62, p.x + Math.cos(now * 0.005 + i) * 24, p.y + 20);
+      }
+    }
+    if (this.lowGravEventT > 0 || d.baseLowGrav) {
+      for (let i = 0; i < 6; i++) {
+        const px = p.x + Math.sin(now * 0.002 + i * 1.7) * 56;
+        const py = p.y + 30 - ((now * 0.03 + i * 37) % 90);
+        aura.fillStyle(0xbfa7ff, 0.5);
+        aura.fillCircle(px, py, 2.5);
+      }
+    }
+  }
+
+  /** Syncs the compact Chaos HUD (rank, twist, fever, objective, event timer). */
+  private updateChaosHud(force = false): void {
+    const el = this.chaosHudEl;
+    if (!el) return;
+    const d = this.director;
+    const show = !!d && this.started && !this.gameOver;
+    if (!show) {
+      if (!el.classList.contains('hidden')) el.classList.add('hidden');
+      return;
+    }
+    if (el.classList.contains('hidden')) el.classList.remove('hidden');
+    if (force) {
+      this.lastRankKey = '';
+      this.lastChaosStyle = '';
+      this.lastFeverPct = -1;
+      this.lastChaosText = '';
+      this.lastChaosObj = '';
+      this.lastChaosEvent = '';
+    }
+    const rd = d.rankDef;
+    const rankKey = `${rd.r}:${d.odActive ? 1 : 0}`;
+    if (rankKey !== this.lastRankKey) {
+      this.lastRankKey = rankKey;
+      if (this.chaosRankEl) {
+        this.chaosRankEl.textContent = rd.r;
+        this.chaosRankEl.dataset.rank = rd.r;
+        this.chaosRankEl.style.color = d.odActive ? '#ffd34d' : rd.css;
+        this.chaosRankEl.style.borderColor = d.odActive ? '#ffd34d' : rd.css;
+      }
+      el.classList.toggle('od', d.odActive);
+    }
+    const styleTxt = d.odActive
+      ? `OVERDRIVE · ${Math.max(0, d.odT).toFixed(1)}s`
+      : `STYLE ${Math.round(d.style)}`;
+    if (styleTxt !== this.lastChaosStyle) {
+      this.lastChaosStyle = styleTxt;
+      if (this.chaosStyleEl) this.chaosStyleEl.textContent = styleTxt;
+    }
+    const feverPct = d.odActive
+      ? Math.round((Math.max(0, d.odT) / OVERDRIVE_TIME) * 100)
+      : Math.round((d.fever / FEVER_MAX) * 100);
+    const clamped = Math.max(0, Math.min(100, feverPct));
+    if (clamped !== this.lastFeverPct) {
+      this.lastFeverPct = clamped;
+      if (this.chaosFeverEl) this.chaosFeverEl.style.width = `${clamped}%`;
+    }
+    const twistTxt = `TWIST · ${d.twist.name.toUpperCase()}`;
+    if (twistTxt !== this.lastChaosText) {
+      this.lastChaosText = twistTxt;
+      if (this.chaosTwistEl) {
+        this.chaosTwistEl.textContent = twistTxt;
+        this.chaosTwistEl.style.color = d.twist.css;
+      }
+    }
+    const activeObj = this.objectives.find((o) => !o.done);
+    let objTxt = '';
+    let objDone = false;
+    if (activeObj) {
+      const cur = Math.min(activeObj.def.goal, this.objStats[activeObj.def.stat] ?? 0);
+      objTxt = `${activeObj.def.label.toUpperCase()} ${cur}/${activeObj.def.goal}`;
+    } else if (this.objectives.length > 0) {
+      objTxt = 'ALL OBJECTIVES COMPLETE';
+      objDone = true;
+    }
+    if (objTxt !== this.lastChaosObj) {
+      this.lastChaosObj = objTxt;
+      if (this.chaosObjEl) {
+        this.chaosObjEl.textContent = objTxt;
+        this.chaosObjEl.classList.toggle('done', objDone);
+      }
+    }
+    let evTxt = '';
+    let evCss = '';
+    if (d.evt) {
+      evTxt =
+        d.evt.stage === 'telegraph'
+          ? `${d.evt.def.name.toUpperCase()} IN ${Math.ceil(Math.max(0, d.evt.t))}s`
+          : `${d.evt.def.name.toUpperCase()} · ${Math.ceil(Math.max(0, d.evt.t))}s`;
+      evCss = d.evt.def.css;
+    } else if (this.setPiece && !this.setPiece.done) {
+      const sp = this.setPiece;
+      if (sp.def.id === 'lastStand' && sp.stage >= 1) {
+        evTxt = `LAST STAND · ${Math.ceil(Math.max(0, sp.t))}s`;
+      } else if (sp.def.id === 'railSiege' && sp.stage > 0) {
+        evTxt = `RAIL SIEGE · ${Math.min(4, sp.stage)}/4`;
+      } else if (sp.def.id === 'bridgeCollapse' && sp.stage > 0) {
+        evTxt = `BRIDGE COLLAPSE · ${Math.min(10, sp.stage)}/10`;
+      } else {
+        evTxt = sp.def.name.toUpperCase();
+      }
+      evCss = sp.def.css;
+    }
+    if (evTxt !== this.lastChaosEvent) {
+      this.lastChaosEvent = evTxt;
+      if (this.chaosEventEl) {
+        this.chaosEventEl.textContent = evTxt;
+        this.chaosEventEl.classList.toggle('hidden', !evTxt);
+        if (evCss) this.chaosEventEl.style.color = evCss;
+      }
+    }
+  }
+
+  /** Dash-time roguelite modifiers (Trail of Fire / Dash Shards). */
+  private onDashMods(): void {
+    const p = this.player;
+    if (this.runMods.includes('trailOfFire')) {
+      const x = Phaser.Math.Clamp(p.x, 30, ARENA_W - 30);
+      const gy = this.groundTopAt(x);
+      this.chaosStrikes.push({
+        x,
+        y: gy - 8,
+        r: 44,
+        t: 0.1,
+        delay: 0.1,
+        every: 0.32,
+        left: 3,
+        dmg: this.powerDamage(9),
+        color: 0xff8a3d,
+        kind: 'fire',
+        hitEnemies: true,
+        hitPlayer: false,
+        heavy: false,
+        life: 0.1,
+      });
+    }
+    if (this.runMods.includes('dashShards')) {
+      const n = 6;
+      for (let i = 0; i < n; i++) {
+        const ang =
+          (i / n) * Math.PI * 2 + (p.facingDir > 0 ? 0 : Math.PI / n);
+        this.firePowerBolt(ang, {
+          dmg: this.powerDamage(8),
+          speed: 560,
+          tint: 0xff5ce1,
+          tex: 'dot',
+          scale: 1.7,
+          range: 280,
+          tag: 'mod-shard',
+          trail: 0xff5ce1,
+        });
+      }
+      fxRing(this, this.fxGroup, p.x, p.y - 24, 12, 74, 0xff5ce1, 4, 220, 0.9);
+    }
+  }
+
+  /** QA / debug helper: force a Chaos event telegraph immediately. */
+  forceChaos(id: ChaosEventId): boolean {
+    if (!this.director) return false;
+    if (this.paused || this.gameOver || this.betweenLevels) return false;
+    return this.director.forceEvent(id, this.directorHost);
+  }
+
   update(_time: number, delta: number): void {
     const frameDt = Math.min(delta, 50) / 1000;
     this.updatePod(frameDt);
@@ -5787,7 +8093,8 @@ export class PlayScene extends Phaser.Scene {
       this.specHoldT += dtSec;
     } else if (this.specPrev) {
       this.specPrev = false;
-      if (this.specHoldT >= HOLD_TIME) this.tryCast('hold');
+      const holdNeed = POWER_TUNING[this.effPower].holdTime;
+      if (this.specHoldT >= holdNeed) this.tryCast('hold');
       else this.tryCast('tap');
     }
     this.cds.tap = Math.max(0, this.cds.tap - dtSec);
@@ -5808,6 +8115,7 @@ export class PlayScene extends Phaser.Scene {
     }
 
     this.prevVy = this.player.fallSpeed;
+    const groundedAtJump = this.player.isGrounded();
     this.player.update(
       delta,
       left,
@@ -5816,13 +8124,26 @@ export class PlayScene extends Phaser.Scene {
       dashPressed,
       attackPressed,
       this.waves.enemies,
+      (this.kJ?.isDown ?? false) || touch.attack,
     );
+    // Double Jump twist: one mid-air jump per airtime (after the ground jump check).
+    if (jumpPressed && !groundedAtJump && this.player.airJumpsLeft > 0 && !this.player.isHurt) {
+      if (this.player.airJump()) {
+        fxRing(this, this.fxGroup, this.player.x, this.player.y + 20, 8, 40, 0x7df9ff, 3, 220, 0.85, 0.5);
+        this.dust.explode(6, this.player.x, this.player.y + 38);
+      }
+    }
+    this.syncWeaponState();
+    this.updateWeaponPickups(dtSec);
+    this.updateEnemyShots(dtSec);
+    this.updateDirector(dtSec);
 
     // Per-power silhouette overlay, dash afterimages and Mech beam recoil.
     this.syncPowerOverlay();
     if (this.player.dashId !== this.lastDashSerial) {
       this.lastDashSerial = this.player.dashId;
       this.spawnDashAfterimages();
+      this.onDashMods();
     }
     if (this.beam && this.beamRecoil > 0) {
       this.beamRecoil = Math.max(0, this.beamRecoil - dtSec * 4.5);
@@ -5851,12 +8172,40 @@ export class PlayScene extends Phaser.Scene {
     this.updateBeam(dtSec);
     if (this.pendingSlam) {
       this.pendingSlam.t -= dtSec;
-      const st = 1 - Math.max(0, this.pendingSlam.t) / 0.5;
+      const slamTotal = POWER_TUNING.storm.slamTime ?? 0.5;
+      const st = 1 - Math.max(0, this.pendingSlam.t) / slamTotal;
       this.slamTelegraph
         ?.setScale(1.3 - st * 0.3)
         .setAlpha(0.07 + st * 0.1);
-      if (this.pendingSlam.t <= 0) this.executeSlam(this.pendingSlam.x);
+      if (this.pendingSlam.t <= 0) {
+        this.executeSlam(this.pendingSlam.x, this.pendingSlam.dmg, this.pendingSlam.echo);
+      }
     }
+    // Cosmic Fist wind-up (tap: quick blast · hold: astral slam with super armor).
+    if (this.fistWindup) {
+      const fw = this.fistWindup;
+      fw.t -= dtSec;
+      if (fw.t <= 0) {
+        this.fistWindup = null;
+        if (fw.hold) this.ultimate(fw.dmg, fw.radius, fw.dir);
+        else this.shockwave(fw.radius, fw.dmg, fw.dir);
+      }
+    }
+    // Power Echo modifier: delayed weaker recast.
+    if (this.powerEcho) {
+      this.powerEcho.t -= dtSec;
+      if (this.powerEcho.t <= 0) {
+        const ec = this.powerEcho;
+        this.powerEcho = null;
+        this.echoCast = true;
+        this.echoFactor = 0.55;
+        this.powerCastHits = 0;
+        this.castPower(ec.id, ec.kind);
+        this.echoCast = false;
+        this.echoFactor = 1;
+      }
+    }
+    this.updateChaosWorld(dtSec);
     this.updateTrial(dtSec);
     this.updateProjectiles(dtSec);
 
@@ -5922,8 +8271,10 @@ export class PlayScene extends Phaser.Scene {
       const done = coin.update(dtSec, this.player.x, this.player.y - 20, this.magnetRadius);
       if (done) {
         if (coin.collected) {
-          this.grantCoins(1);
-          this.addScore(2);
+          const worth = this.coinPickupValue();
+          this.grantCoins(worth);
+          this.addScore(2 * worth);
+          this.addObjStat('coins', 1);
           sound.coin();
           this.sparksCoin.explode(8, coin.x, coin.y);
         }
@@ -5976,34 +8327,121 @@ export class PlayScene extends Phaser.Scene {
     this.updatePowerHud();
     this.updateHpHud();
     this.updateBossBar();
+    this.updateChaosHud();
+    this.updateWeaponHud();
+    this.drawChaosFx();
     this.drawQA();
+  }
+
+  /** Storm God hammer hits chain a zap to nearby foes within chainRange. */
+  private stormChainFrom(first: Enemy, jumps: number, range: number): void {
+    const hitSet = new Set<Enemy>([first]);
+    let from = first;
+    let left = Math.max(0, Math.min(jumps, 5));
+    while (left > 0) {
+      let next: Enemy | null = null;
+      let bestD = range;
+      for (const e of this.waves.enemies) {
+        if (e.dead || hitSet.has(e)) continue;
+        const d = Math.hypot(e.x - from.x, e.y - from.y);
+        if (d < bestD) {
+          bestD = d;
+          next = e;
+        }
+      }
+      if (!next) break;
+      hitSet.add(next);
+      left--;
+      const dmg = this.powerDamage(8);
+      fxZap(
+        this,
+        this.fxGroup,
+        from.x,
+        from.y - 28,
+        next.x,
+        next.y - 28,
+        0xffe14d,
+        4,
+        170,
+        10,
+      );
+      this.dealPowerDamage(next, dmg, Math.sign(next.x - from.x) || 1, false, 3);
+      from = next;
+    }
+  }
+
+  /** Bookkeeping when a power projectile lands (objectives, sweeps, style). */
+  private notePowerHit(style = 3): void {
+    this.powerCastHits++;
+    this.powerHitCount++;
+    this.addObjStat('powerHits');
+    if (this.powerCastHits === 2) {
+      this.powerSweeps++;
+      this.addObjStat('sweeps');
+    }
+    this.director?.addStyle(style, this.directorHost);
   }
 
   private updateProjectiles(dt: number): void {
     const p = this.player;
     for (let i = this.projectiles.length - 1; i >= 0; i--) {
       const b = this.projectiles[i];
+      const bx = b.x;
+      const by = b.y;
+      // Sovereign seeking orbs steer toward the nearest live target.
+      if (b.homing > 0 && !b.boomerang) {
+        let best: Enemy | null = null;
+        let bestD = 520;
+        for (const e of this.waves.enemies) {
+          if (e.dead) continue;
+          if (e.lastHitId === b.hitKey) continue;
+          const d = Math.hypot(e.x - b.x, e.y - 30 - b.y);
+          if (d < bestD) {
+            bestD = d;
+            best = e;
+          }
+        }
+        if (best) b.steer(best.x, best.y - 30, dt);
+      }
       const gone = b.update(dt, p.x, p.y, ARENA_W);
+      const isWeaponBolt =
+        b.tag.startsWith('weapon') || b.tag === 'iai-wave';
+      const isPowerBolt = b.tag.startsWith('power');
+      const consume = (): boolean => {
+        if (b.boomerang) return false;
+        b.hitsLeft--;
+        return b.hitsLeft <= 0;
+      };
       if (!b.dead) {
         for (const e of [...this.waves.enemies]) {
+          if (b.dead) break;
           if (e.dead || e.lastHitId === b.hitKey) continue;
           if (Math.abs(e.x - b.x) > e.halfWidth + 18) continue;
           if (Math.abs(e.y - 30 - b.y) > 90) continue;
           e.lastHitId = b.hitKey;
+          b.hitCount++;
+          const knockDir = Math.sign(e.x - b.x) || p.facingDir;
+          e.applyCrowdControl(b.slow, b.slowTime, b.root);
           const res = this.dealDamage(
             e,
             b.dmg,
-            Math.sign(b.x - e.x) || p.facingDir,
-            b.dmg >= 16,
+            knockDir,
+            b.heavy || b.dmg >= 16,
           );
-          if (b.pull > 0 && res !== 'immune') {
-            e.setVelocity(
-              Phaser.Math.Clamp((p.x - e.x) * 5.5, -720, 720),
-              -160,
-            );
+          if (res !== 'immune') {
+            if (b.knock > 0) e.setVelocity(knockDir * b.knock, -240);
+            if (b.pull > 0) {
+              const pullV = Phaser.Math.Clamp((p.x - e.x) * 5.5, -720, 720);
+              e.setVelocity(pullV, -160);
+            }
+            this.sparksHit.explode(5, b.x, b.y);
+            if (isWeaponBolt) this.weaponDealt.add(e);
+            if (isPowerBolt) this.notePowerHit(3);
           }
-          if (res !== 'immune') this.sparksHit.explode(5, b.x, b.y);
-          if (!b.boomerang) {
+          if (b.tag === 'power-storm') {
+            this.stormChainFrom(e, POWER_TUNING.storm.chain ?? 4, POWER_TUNING.storm.chainRange ?? 170);
+          }
+          if (consume()) {
             b.fizzle();
             break;
           }
@@ -6015,7 +8453,7 @@ export class PlayScene extends Phaser.Scene {
           if (Math.abs(c.rect.y - b.y) > 66) continue;
           c.lastHitId = b.hitKey;
           this.damageCrate(c, b.dmg, Math.sign(b.x - c.rect.x) || p.facingDir);
-          if (!b.boomerang) {
+          if (consume()) {
             b.fizzle();
             break;
           }
@@ -6027,7 +8465,7 @@ export class PlayScene extends Phaser.Scene {
           if (Math.abs(bar.rect.y - b.y) > 66) continue;
           bar.lastHitId = b.hitKey;
           this.damageBarricade(bar, b.dmg, Math.sign(b.x - bar.rect.x) || p.facingDir);
-          if (!b.boomerang) {
+          if (consume()) {
             b.fizzle();
             break;
           }
@@ -6039,13 +8477,20 @@ export class PlayScene extends Phaser.Scene {
           if (Math.abs(brl.rect.y - b.y) > 66) continue;
           brl.lastHitId = b.hitKey;
           this.damageBarrel(brl, b.dmg, Math.sign(b.x - brl.rect.x) || p.facingDir);
-          if (!b.boomerang) {
+          if (consume()) {
             b.fizzle();
             break;
           }
         }
       }
-      if (gone || b.dead) this.projectiles.splice(i, 1);
+      if (gone || b.dead) {
+        // Web bolts that miss splat and leave a sticky burst behind.
+        if (b.tag === 'power-web' && b.hitCount === 0) {
+          fxRing(this, this.fxGroup, bx, by, 4, 30, 0x7dffb0, 3, 240, 0.8);
+          fxBurst(this, this.fxGroup, bx, by, 0x7dffb0, 6, 34, 0.4, 280);
+        }
+        this.projectiles.splice(i, 1);
+      }
     }
   }
 }

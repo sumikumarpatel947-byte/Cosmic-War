@@ -2,6 +2,7 @@ import Phaser from 'phaser';
 import { sound } from './sound';
 import { DIFFICULTY_BY_ID, type DifficultyId } from './powers';
 import { ARENA_W, GROUND_TOP } from './themes';
+import { WEAPON_BY_ID, type WeaponId } from './weapons';
 
 export type EnemyKind =
   | 'brawler'
@@ -37,6 +38,72 @@ export interface EnemyContext {
   onChannelInterrupted?(e: Enemy, x: number, y: number): void;
   onSummonComplete?(e: Enemy, x: number, y: number): void;
   onStrikerDash?(e: Enemy, endX: number): void;
+  /** Enemy relic-weapon swing / slam / drop FX (telegraph is drawn by the enemy). */
+  onEnemyWeaponFx?(
+    e: Enemy,
+    event: 'windup' | 'swing' | 'slam' | 'throw' | 'drop' | 'break',
+    weaponId: WeaponId,
+    dir: number,
+  ): void;
+  /** Enemy weapon projectile (chakram disc / katana crescent wave). */
+  spawnEnemyShot?(
+    kind: 'disc' | 'crescent',
+    x: number,
+    y: number,
+    dir: number,
+    owner: Enemy,
+    weaponId: WeaponId,
+  ): void;
+}
+
+/* ---------------- Enemy relic-weapon attacks ---------------- */
+
+type WeaponAtkKind = 'slash' | 'sweep' | 'quake' | 'thrust' | 'throw' | 'bossCombo';
+
+interface WeaponAtk {
+  kind: WeaponAtkKind;
+  /** Base windup in seconds before difficulty attack-rate scaling. */
+  windup: number;
+  strike: number;
+  recover: number;
+  range: number;
+  lunge: number;
+  dmgMul: number;
+  radius?: number;
+  /** Height of the thrust/slash hit lane. */
+  laneH?: number;
+}
+
+const WPN_ATK: Record<WeaponId, Partial<Record<EnemyKind, WeaponAtk>>> = {
+  katana: {
+    brawler: { kind: 'slash', windup: 0.42, strike: 0.18, recover: 0.5, range: 124, lunge: 540, dmgMul: 1.0 },
+    striker: { kind: 'slash', windup: 0.34, strike: 0.16, recover: 0.42, range: 130, lunge: 720, dmgMul: 1.05 },
+    brute: { kind: 'sweep', windup: 0.6, strike: 0.22, recover: 0.72, range: 178, lunge: 140, dmgMul: 1.12, laneH: 120 },
+    boss: { kind: 'bossCombo', windup: 0.6, strike: 0.5, recover: 0.72, range: 150, lunge: 420, dmgMul: 1.0, laneH: 110 },
+  },
+  maul: {
+    brawler: { kind: 'quake', windup: 0.62, strike: 0.2, recover: 0.65, range: 0, lunge: 0, dmgMul: 1.12, radius: 118 },
+    striker: { kind: 'quake', windup: 0.5, strike: 0.18, recover: 0.55, range: 0, lunge: 0, dmgMul: 1.0, radius: 112 },
+    brute: { kind: 'quake', windup: 0.72, strike: 0.22, recover: 0.8, range: 0, lunge: 0, dmgMul: 1.25, radius: 164 },
+    boss: { kind: 'quake', windup: 0.82, strike: 0.24, recover: 0.82, range: 0, lunge: 0, dmgMul: 1.22, radius: 208 },
+  },
+  lance: {
+    brawler: { kind: 'thrust', windup: 0.45, strike: 0.18, recover: 0.5, range: 238, lunge: 640, dmgMul: 1.05, laneH: 48 },
+    striker: { kind: 'thrust', windup: 0.4, strike: 0.2, recover: 0.5, range: 262, lunge: 840, dmgMul: 1.1, laneH: 48 },
+    brute: { kind: 'thrust', windup: 0.6, strike: 0.22, recover: 0.66, range: 248, lunge: 430, dmgMul: 1.15, laneH: 62 },
+    boss: { kind: 'thrust', windup: 0.66, strike: 0.26, recover: 0.72, range: 304, lunge: 560, dmgMul: 1.1, laneH: 76 },
+  },
+  chakram: {
+    brawler: { kind: 'throw', windup: 0.46, strike: 0.15, recover: 0.58, range: 0, lunge: 0, dmgMul: 0.95 },
+    striker: { kind: 'throw', windup: 0.4, strike: 0.15, recover: 0.52, range: 0, lunge: 0, dmgMul: 0.95 },
+    brute: { kind: 'throw', windup: 0.56, strike: 0.18, recover: 0.68, range: 0, lunge: 0, dmgMul: 1.0 },
+    boss: { kind: 'throw', windup: 0.56, strike: 0.2, recover: 0.66, range: 0, lunge: 0, dmgMul: 1.05 },
+  },
+};
+
+/** Minion kinds that can pick up and swing relic weapons. */
+export function canWieldRelic(kind: EnemyKind): boolean {
+  return kind === 'brawler' || kind === 'brute' || kind === 'striker' || kind === 'boss';
 }
 
 interface KindCfg {
@@ -146,6 +213,25 @@ export class Enemy extends Phaser.Physics.Arcade.Sprite {
   private edgeBlocked = false;
   /** Counts down while an enemy is mid-leap over a bottomless gap. */
   private gapJumpT = 0;
+  /** True from takeoff until landing so leaps never fall short on slow frames. */
+  private leaping = false;
+
+  /* ---------------- Relic weapon runtime ---------------- */
+  weaponId: WeaponId | null = null;
+  weaponHitsLeft = 0;
+  /** Giant Elite / bounty / piñata modifiers applied by the Chaos Director. */
+  elite = false;
+  frenzyMul = 1;
+  /** Web-Striker slow (fraction of move speed removed) and root timers. */
+  slowT = 0;
+  slowMul = 1;
+  rootT = 0;
+  private baseRate = 1;
+  private weaponHeavyHits = 0;
+  private wpnImg?: Phaser.GameObjects.Image;
+  private wAtk: WeaponAtk | null = null;
+  private wHitCount = 0;
+  private wBreakPending = false;
 
   constructor(
     scene: Phaser.Scene,
@@ -159,6 +245,7 @@ export class Enemy extends Phaser.Physics.Arcade.Sprite {
     this.kind = kind;
     const cfg = KIND_CFG[kind];
     this.rate = DIFFICULTY_BY_ID[difficulty]?.attackRate ?? 1;
+    this.baseRate = this.rate;
     this.maxHp = Math.max(1, Math.round(cfg.hp * hpMul));
     this.hp = this.maxHp;
     this.hoverBaseY = y;
@@ -186,6 +273,11 @@ export class Enemy extends Phaser.Physics.Arcade.Sprite {
 
   get halfWidth(): number {
     return (this.body as Phaser.Physics.Arcade.Body).width / 2;
+  }
+
+  /** Damage carried by thrown relic projectiles (chakram disc / crescent wave). */
+  get shotDmg(): number {
+    return Math.max(4, Math.round(this.cfg.dmg * (this.kind === 'boss' ? 1.0 : 0.85)));
   }
 
   private get cfg(): KindCfg {
@@ -250,6 +342,17 @@ export class Enemy extends Phaser.Physics.Arcade.Sprite {
     this.aiState = 'stagger';
     this.aiT = heavy ? 0.55 : 0.3;
     this.clearTelegraph();
+    // Disarm loop: two heavy staggers knock a relic weapon out of minion hands.
+    if (
+      heavy &&
+      this.weaponId &&
+      this.kind !== 'boss' &&
+      !this.dead &&
+      this.hp > 0
+    ) {
+      this.weaponHeavyHits++;
+      if (this.weaponHeavyHits >= 2) this.dropWeapon(this.lastCtx, false);
+    }
     if (this.hp <= 0) {
       this.clearSigil();
       this.die();
@@ -281,6 +384,7 @@ export class Enemy extends Phaser.Physics.Arcade.Sprite {
   private die(): void {
     this.dead = true;
     this.aiState = 'dead';
+    if (this.weaponId) this.dropWeapon(this.lastCtx, false);
     this.clearTelegraph();
     this.clearSigil();
     this.collider?.destroy();
@@ -298,9 +402,290 @@ export class Enemy extends Phaser.Physics.Arcade.Sprite {
   }
 
   destroy(fromScene?: boolean): void {
+    this.wpnImg?.destroy();
+    this.wpnImg = undefined;
     this.clearTelegraph();
     this.clearSigil();
     super.destroy(fromScene);
+  }
+
+  /* ---------------- Relic weapon methods ---------------- */
+
+  canWieldWeapon(): boolean {
+    return canWieldRelic(this.kind) && !this.dead;
+  }
+
+  /** Equips a relic weapon (from a crate drop, pickup, or boss phase). */
+  giveWeapon(id: WeaponId): void {
+    const def = WEAPON_BY_ID[id];
+    this.weaponId = id;
+    this.weaponHitsLeft = def.maxHits;
+    this.weaponHeavyHits = 0;
+    this.wAtk = null;
+    this.wHitCount = 0;
+    this.wpnImg?.destroy();
+    this.wpnImg = this.scene.add
+      .image(this.x, this.y, def.tex)
+      .setDepth(4.65)
+      .setScale(0.86);
+    this.updateWeaponVisual();
+  }
+
+  /** Drops or breaks the current weapon; `broke` suppresses the pickup drop. */
+  private dropWeapon(ctx: EnemyContext | null, broke: boolean): void {
+    const id = this.weaponId;
+    if (!id) return;
+    this.weaponId = null;
+    this.weaponHitsLeft = 0;
+    this.weaponHeavyHits = 0;
+    this.wAtk = null;
+    this.wHitCount = 0;
+    this.wBreakPending = false;
+    this.wpnImg?.destroy();
+    this.wpnImg = undefined;
+    ctx?.onEnemyWeaponFx?.(this, broke ? 'break' : 'drop', id, this.facing);
+  }
+
+  /** Web-Striker tether zones: slows movement, then roots briefly. */
+  applyCrowdControl(slow: number, slowTime: number, root: number): void {
+    if (this.dead) return;
+    if (root > 0) this.rootT = Math.max(this.rootT, root);
+    if (slow > 0 && slowTime > 0) {
+      this.slowT = Math.max(this.slowT, slowTime);
+      this.slowMul = Math.min(this.slowMul, 1 - Phaser.Math.Clamp(slow, 0, 0.75));
+    }
+  }
+
+  /** Difficulty frenzy (Chaos event) scales attack cadence without compounding. */
+  setFrenzy(mul: number): void {
+    if (this.frenzyMul === mul) return;
+    this.frenzyMul = mul;
+    this.rate = this.baseRate * mul;
+  }
+
+  /** Giant Elite: buffs HP, size and worth; used by the Giant Elite event. */
+  makeElite(hpMul = 3, scaleUp = 1.34): void {
+    if (this.elite) return;
+    this.elite = true;
+    this.maxHp = Math.round(this.maxHp * hpMul);
+    this.hp = this.maxHp;
+    this.setScale(scaleUp);
+  }
+
+  private weaponAtk(): WeaponAtk | null {
+    if (!this.weaponId || !this.wAtk) {
+      this.wAtk = this.weaponId ? WPN_ATK[this.weaponId][this.kind] ?? null : null;
+    }
+    return this.wAtk;
+  }
+
+  /** Windup + color-coded telegraph for the equipped relic weapon. */
+  private beginWeaponWindup(ctx: EnemyContext): void {
+    const atk = this.weaponAtk();
+    const def = this.weaponId ? WEAPON_BY_ID[this.weaponId] : null;
+    if (!atk || !def) return;
+    this.aiState = 'windup';
+    this.strikeKind = 'weapon';
+    this.windupTotal = atk.windup / this.rate;
+    this.aiT = this.windupTotal;
+    this.attackHitDone = false;
+    this.wHitCount = 0;
+    this.strikeDir = Math.sign(ctx.player.x - this.x) || this.facing;
+    this.setVelocityX(0);
+    this.clearTelegraph();
+    const col = def.color;
+    const S = this.scene;
+    if (atk.kind === 'quake') {
+      this.telegraph = S.add
+        .circle(this.x, this.y + 22, atk.radius ?? 120, col, 0.12)
+        .setStrokeStyle(3, col, 0.9)
+        .setDepth(2);
+    } else if (atk.kind === 'slash' || atk.kind === 'sweep' || atk.kind === 'bossCombo') {
+      this.telegraph = S.add
+        .rectangle(
+          this.x + this.strikeDir * (atk.range * 0.5),
+          this.y - 16,
+          atk.range,
+          atk.kind === 'sweep' ? 72 : 34,
+          col,
+          0.14,
+        )
+        .setStrokeStyle(3, col, 0.9)
+        .setDepth(2);
+    } else if (atk.kind === 'thrust') {
+      this.telegraph = S.add
+        .rectangle(
+          this.x + this.strikeDir * (atk.range * 0.5),
+          this.y - 20,
+          atk.range,
+          16,
+          col,
+          0.2,
+        )
+        .setStrokeStyle(2, 0xffffff, 0.75)
+        .setDepth(2);
+    } else {
+      // throw: landing marker at the turnaround point
+      this.telegraph = S.add
+        .circle(this.x + this.strikeDir * 250, this.y - 24, 28, col, 0.12)
+        .setStrokeStyle(3, col, 0.9)
+        .setDepth(2);
+    }
+    ctx.onEnemyWeaponFx?.(this, 'windup', def.id, this.strikeDir);
+  }
+
+  private executeWeaponAttack(ctx: EnemyContext): void {
+    const atk = this.weaponAtk();
+    const def = this.weaponId ? WEAPON_BY_ID[this.weaponId] : null;
+    if (!atk || !def) {
+      this.aiState = 'recover';
+      this.aiT = 0.4 / this.rate;
+      return;
+    }
+    this.wHitCount = 0;
+    this.wAtk = atk;
+    this.strikeKind = 'weapon';
+    this.attackHitDone = false;
+    if (atk.kind === 'throw') {
+      this.clearTelegraph();
+      this.setVelocityX(0);
+      const shots = this.kind === 'boss' && this.bossPhase >= 2 ? 2 : 1;
+      for (let i = 0; i < shots; i++) {
+        ctx.spawnEnemyShot?.(
+          'disc',
+          this.x + this.strikeDir * (26 + i * 10),
+          this.y - 24 - i * 16,
+          this.strikeDir,
+          this,
+          def.id,
+        );
+      }
+      this.wSwingHeld(ctx);
+      if (this.wBreakPending) {
+        this.wBreakPending = false;
+        this.dropWeapon(ctx, true);
+      }
+      this.aiState = 'recover';
+      this.aiT = atk.recover / this.rate;
+      ctx.onEnemyWeaponFx?.(this, 'throw', def.id, this.strikeDir);
+      return;
+    }
+    this.aiState = 'strike';
+    this.aiT = atk.strike;
+    this.setVelocityX(this.strikeDir * atk.lunge);
+    ctx.onEnemyWeaponFx?.(this, atk.kind === 'quake' ? 'slam' : 'swing', def.id, this.strikeDir);
+  }
+
+  /** Durability cost for one weapon swing; breaks at zero (deferred to strike end). */
+  private wSwingHeld(ctx: EnemyContext): void {
+    void ctx;
+    if (this.weaponId && this.weaponHitsLeft > 0) {
+      this.weaponHitsLeft--;
+      if (this.weaponHitsLeft <= 0) this.wBreakPending = true;
+    }
+  }
+
+  private updateWeaponStrike(ctx: EnemyContext): void {
+    const atk = this.wAtk;
+    const def = this.weaponId ? WEAPON_BY_ID[this.weaponId] : null;
+    if (!atk) {
+      this.aiT = 0;
+      return;
+    }
+    const p = ctx.player;
+    const dx = p.x - this.x;
+    const adx = Math.abs(dx);
+    const dy = Math.abs(p.y - this.y);
+    const inFront = dx === 0 || Math.sign(dx) === this.strikeDir || adx < 24;
+    const phaseMul = this.kind === 'boss' && this.bossPhase >= 3 ? 1.12 : 1;
+    const dmg = Math.round(atk.dmgMul * this.cfg.dmg * phaseMul);
+    const canHit = !ctx.player.isInvulnerable();
+
+    if (atk.kind === 'quake') {
+      if (!this.attackHitDone && this.aiT <= atk.strike * 0.65) {
+        this.attackHitDone = true;
+        const r = atk.radius ?? 120;
+        if (Math.abs(dx) < r && dy < 130 && canHit) p.hurt(dmg, this.x);
+        const ring = this.scene.add
+          .circle(this.x, this.y + 20, 16)
+          .setStrokeStyle(5, (def?.color ?? 0xffffff) >>> 0, 0.95)
+          .setDepth(6)
+          .setBlendMode(Phaser.BlendModes.ADD);
+        this.scene.tweens.add({
+          targets: ring,
+          scale: r / 16,
+          alpha: 0,
+          duration: 300,
+          ease: 'Cubic.easeOut',
+          onComplete: () => ring.destroy(),
+        });
+      }
+      return;
+    }
+    if (atk.kind === 'bossCombo') {
+      // Two chained cuts + a crescent wave on the second cut.
+      if (!this.attackHitDone && this.aiT <= atk.strike * 0.72) {
+        if (inFront && adx < atk.range && dy < (atk.laneH ?? 100) && canHit) {
+          p.hurt(dmg, this.x);
+          this.attackHitDone = true;
+        }
+        this.wHitCount = 1;
+      }
+      if (this.wHitCount === 1 && this.aiT <= atk.strike * 0.38) {
+        this.wHitCount = 2;
+        this.attackHitDone = false;
+        if (def) {
+          ctx.spawnEnemyShot?.(
+            'crescent',
+            this.x + this.strikeDir * 34,
+            this.y - 26,
+            this.strikeDir,
+            this,
+            def.id,
+          );
+          this.wSwingHeld(ctx);
+        }
+      }
+      if (!this.attackHitDone && this.wHitCount === 2 && this.aiT <= atk.strike * 0.3) {
+        if (inFront && adx < atk.range + 40 && dy < (atk.laneH ?? 100) + 16 && canHit) {
+          p.hurt(Math.round(dmg * 1.25), this.x);
+          this.attackHitDone = true;
+        }
+      }
+      return;
+    }
+    // slash / sweep / thrust: one active hit window at the start of the strike.
+    if (!this.attackHitDone && this.aiT > atk.strike * 0.3) {
+      const lane = atk.laneH ?? 92;
+      if (inFront && adx < atk.range && dy < lane && canHit) {
+        p.hurt(dmg, this.x);
+        this.attackHitDone = true;
+      }
+    }
+  }
+
+  /** Keeps the drawn weapon sprite glued to the enemy's hand. */
+  private updateWeaponVisual(): void {
+    const img = this.wpnImg;
+    if (!img) return;
+    if (!this.weaponId || this.dead) {
+      img.setVisible(false);
+      return;
+    }
+    img.setVisible(true);
+    const dir = this.aiState === 'windup' || this.aiState === 'strike' ? this.strikeDir : this.facing;
+    let ang = dir > 0 ? -32 : 32;
+    if (this.aiState === 'windup') {
+      const t = 1 - Math.max(0, this.aiT) / Math.max(0.01, this.windupDur());
+      ang += dir * -46 * t;
+    } else if (this.aiState === 'strike') {
+      ang += dir * 86;
+    }
+    img
+      .setPosition(this.x + dir * 22, this.y - 12)
+      .setFlipX(dir < 0)
+      .setAngle(ang)
+      .setAlpha(this.aiState === 'stagger' ? 0.55 : 1);
   }
 
   private clearTelegraph(): void {
@@ -538,8 +923,14 @@ export class Enemy extends Phaser.Physics.Arcade.Sprite {
     this.lastCtx = ctx;
     const body = this.body as Phaser.Physics.Arcade.Body;
     this.lastPX = ctx.player.x;
-    this.aiT -= dt;
-    this.attackCd -= dt;
+    if (this.slowT > 0) {
+      this.slowT -= dt;
+      if (this.slowT <= 0) this.slowMul = 1;
+    }
+    const rooted = this.rootT > 0;
+    if (rooted) this.rootT = Math.max(0, this.rootT - dt);
+    this.aiT -= rooted ? 0 : dt;
+    this.attackCd -= rooted ? 0 : dt;
     this.bobT += dt;
     this.turnCd -= dt;
     this.gapJumpT = Math.max(0, this.gapJumpT - dt);
@@ -579,6 +970,11 @@ export class Enemy extends Phaser.Physics.Arcade.Sprite {
             );
           } else if (this.strikeKind === 'bossShockwave') {
             this.telegraph.setScale(1 + t * 1.9).setAlpha(0.32 + 0.58 * t);
+          } else if (this.strikeKind === 'weapon') {
+            this.telegraph.setAlpha(0.3 + t * 0.62);
+            if (this.weaponAtk()?.kind === 'quake') {
+              this.telegraph.setScale(1.14 - t * 0.14);
+            }
           } else {
             this.telegraph.setScale(1.35 - t * 0.35);
             this.telegraph.setAlpha(0.1 + t * 0.12);
@@ -588,6 +984,20 @@ export class Enemy extends Phaser.Physics.Arcade.Sprite {
         break;
       }
       case 'strike': {
+        if (this.strikeKind === 'weapon') {
+          this.updateWeaponStrike(ctx);
+          if (this.aiT <= 0) {
+            this.clearTelegraph();
+            this.aiState = 'recover';
+            this.aiT = (this.wAtk?.recover ?? 0.5) / this.rate;
+            this.setVelocityX(0);
+            if (this.wBreakPending) {
+              this.wBreakPending = false;
+              this.dropWeapon(ctx, true);
+            }
+          }
+          break;
+        }
         const cfg = MELEE[this.strikeKind];
         if (this.strikeKind === 'strikerDash') {
           this.tryMeleeHit(ctx, cfg);
@@ -629,6 +1039,9 @@ export class Enemy extends Phaser.Physics.Arcade.Sprite {
 
     this.unstuckRescue(dt, ctx, body);
     this.updateAnim(body);
+    this.updateWeaponVisual();
+    if (rooted) body.setVelocityX(0);
+    else if (this.slowT > 0 && this.slowMul < 1) body.setVelocityX(body.velocity.x * this.slowMul);
   }
 
   private unstuckRescue(
@@ -739,6 +1152,14 @@ export class Enemy extends Phaser.Physics.Arcade.Sprite {
         (this.bossPhase >= 3 ? 1.35 : this.bossPhase === 2 ? 1.15 : 1);
       body.setVelocityX(moveDir * spd);
       if (this.bossAttackT <= 0 && adx < 600) {
+        // Armed bosses alternate relic combos with their native kit every phase.
+        if (this.weaponId && this.weaponAtk() && this.bossAttackIdx % 2 === 0) {
+          this.bossAttackIdx++;
+          this.beginWeaponWindup(ctx);
+          this.bossAttackT = this.nextAttackDelay() / this.rate;
+          sound.bossRoar();
+          return;
+        }
         const cycles: Record<number, string[]> = {
           1: ['bossSlam', 'volley', 'bossCharge'],
           2: ['bossShockwave', 'bossSlam', 'bossCharge', 'volley'],
@@ -776,9 +1197,10 @@ export class Enemy extends Phaser.Physics.Arcade.Sprite {
             ? 300
             : 74;
     const grounded = body.blocked.down || body.touching.down;
+    if (this.leaping && grounded) this.leaping = false;
 
     // Mid-leap over a pit: keep carrying momentum toward the hero until landing.
-    if (this.gapJumpT > 0 && !grounded) {
+    if ((this.leaping || this.gapJumpT > 0) && !grounded) {
       body.setVelocityX(moveDir * Math.max(this.cfg.speed * 1.55, 268));
       return;
     }
@@ -792,6 +1214,7 @@ export class Enemy extends Phaser.Physics.Arcade.Sprite {
         // Short pit: hop it with a boosted leap so the chase stays on the hero.
         body.setVelocityY(-830);
         this.gapJumpT = 0.95;
+        this.leaping = true;
         vx = moveDir * Math.max(this.cfg.speed * 1.55, 268);
         this.edgeBlocked = false;
       } else if (grounded) {
@@ -807,6 +1230,17 @@ export class Enemy extends Phaser.Physics.Arcade.Sprite {
     }
     body.setVelocityX(vx);
 
+    // Armed minions lead with their relic weapon instead of bare fists.
+    if (this.weaponId && this.weaponAtk() && this.attackCd <= 0) {
+      const wk = this.weaponAtk()!.kind;
+      const wTrig =
+        wk === 'throw' ? 500 : wk === 'thrust' ? 300 : wk === 'quake' ? 148 : 150;
+      if (adx < wTrig) {
+        if (!this.groundPathClear(ctx, this.x, ctx.player.x)) return;
+        this.beginWeaponWindup(ctx);
+        return;
+      }
+    }
     if (this.attackCd <= 0 && adx < trigger) {
       // Never start a strike/dash across a bottomless pit: wait for solid ground.
       if (!this.groundPathClear(ctx, this.x, ctx.player.x)) return;
@@ -850,6 +1284,9 @@ export class Enemy extends Phaser.Physics.Arcade.Sprite {
         this.setVelocityX(0);
         break;
       }
+      case 'weapon':
+        this.executeWeaponAttack(ctx);
+        break;
       case 'brawler':
       case 'brute':
       case 'construct':

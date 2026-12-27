@@ -19,6 +19,122 @@ export interface PowerDef {
   stats: PowerStats;
 }
 
+/**
+ * Full, data-driven tuning for every power (tap + hold). PlayScene reads these
+ * values instead of hard-coded constants so tuning happens in one place.
+ */
+export interface PowerTune {
+  tapCd: number;
+  holdCd: number;
+  holdTime: number;
+  tapDmg: number;
+  holdDmg: number;
+  /** Base projectile speed or beam tick size. */
+  tapSpeed: number;
+  /** Range / radius / duration depending on the power. */
+  range: number;
+  // Web-Striker
+  pull?: number;
+  slow?: number;
+  slowTime?: number;
+  spread?: number;
+  bolts?: number;
+  root?: number;
+  // Armor-Mech
+  knock?: number;
+  tick?: number;
+  beamTime?: number;
+  dr?: number;
+  // Storm God
+  chain?: number;
+  chainRange?: number;
+  slamTime?: number;
+  lingerTime?: number;
+  lingerDmg?: number;
+  lingerTick?: number;
+  // Iron Sovereign
+  targets?: number;
+  shieldTime?: number;
+  shieldHits?: number;
+  pulseDmg?: number;
+  pulseRadius?: number;
+  // Cosmic Fist
+  windup?: number;
+  holdRadius?: number;
+}
+
+export const POWER_TUNING: Record<PowerId, PowerTune> = {
+  web: {
+    tapCd: 0.85,
+    holdCd: 2.4,
+    holdTime: 0.45,
+    tapDmg: 7,
+    holdDmg: 6,
+    tapSpeed: 880,
+    range: 640,
+    pull: 70,
+    slow: 0.25,
+    slowTime: 1.2,
+    spread: 0.24,
+    bolts: 3,
+    root: 0.8,
+  },
+  mech: {
+    tapCd: 0.7,
+    holdCd: 4.5,
+    holdTime: 0.45,
+    tapDmg: 13,
+    holdDmg: 7,
+    tapSpeed: 840,
+    range: 430,
+    knock: 520,
+    tick: 0.05,
+    beamTime: 0.9,
+    dr: 0.25,
+  },
+  storm: {
+    tapCd: 1.4,
+    holdCd: 6,
+    holdTime: 0.45,
+    tapDmg: 16,
+    holdDmg: 34,
+    tapSpeed: 640,
+    range: 430,
+    chain: 8,
+    chainRange: 170,
+    slamTime: 0.5,
+    lingerTime: 1.6,
+    lingerDmg: 8,
+    lingerTick: 0.4,
+  },
+  sovereign: {
+    tapCd: 0.85,
+    holdCd: 9,
+    holdTime: 0.45,
+    tapDmg: 14,
+    holdDmg: 12,
+    tapSpeed: 840,
+    range: 620,
+    targets: 2,
+    shieldTime: 4,
+    shieldHits: 3,
+    pulseDmg: 12,
+    pulseRadius: 165,
+  },
+  fist: {
+    tapCd: 1.8,
+    holdCd: 15,
+    holdTime: 0.45,
+    tapDmg: 22,
+    holdDmg: 70,
+    tapSpeed: 0,
+    range: 210,
+    windup: 0.12,
+    slamTime: 0.5,
+    holdRadius: 330,
+  },
+};
+
 // TEMP-FREE-WEAPONS: all power costs set to 0 for weapon testing.
 // Restore original prices: mech 500, storm 1500, sovereign 3500, fist 7500.
 export const POWERS: PowerDef[] = [
@@ -192,6 +308,38 @@ export function isDifficultyId(value: unknown): value is DifficultyId {
   return typeof value === 'string' && DIFFICULTIES.some((d) => d.id === value);
 }
 
+export type ModId =
+  | 'coinMagnet'
+  | 'trailOfFire'
+  | 'meleeRicochet'
+  | 'secondWind'
+  | 'powerEcho'
+  | 'dashShards';
+
+export interface ModDef {
+  id: ModId;
+  name: string;
+  desc: string;
+  css: string;
+}
+
+export const MODIFIERS: ModDef[] = [
+  { id: 'coinMagnet', name: 'Coin Magnet', desc: '+90px pickup radius for the rest of the run', css: '#ffd34d' },
+  { id: 'trailOfFire', name: 'Trail of Fire', desc: 'Dashing leaves burning embers behind you', css: '#ff8a3d' },
+  { id: 'meleeRicochet', name: 'Melee Ricochet', desc: 'Melee hits fling a bolt at the next foe', css: '#7df9ff' },
+  { id: 'secondWind', name: 'Second Wind', desc: 'Once per level, survive a lethal hit at 40 HP', css: '#3dff9e' },
+  { id: 'powerEcho', name: 'Power Echo', desc: 'Powers echo a second, weaker blast', css: '#d9a7ff' },
+  { id: 'dashShards', name: 'Dash Shards', desc: 'Dashing fires a ring of six shards', css: '#ff5ce1' },
+];
+
+export const MOD_BY_ID: Record<ModId, ModDef> = Object.fromEntries(
+  MODIFIERS.map((m) => [m.id, m]),
+) as Record<ModId, ModDef>;
+
+export function isModId(v: unknown): v is ModId {
+  return typeof v === 'string' && MODIFIERS.some((m) => m.id === v);
+}
+
 export interface PowerSave {
   unlocked: PowerId[];
   equipped: PowerId;
@@ -200,6 +348,8 @@ export interface PowerSave {
   upgrades: Record<UpgradeId, number>;
   muted: boolean;
   difficulty: DifficultyId;
+  /** Run-scoped roguelite modifiers; reset on retry / game over. */
+  runMods?: ModId[];
 }
 
 const SAVE_KEY = 'shcw-save-v1';
@@ -226,6 +376,7 @@ function defaultSave(): PowerSave {
     upgrades: defaultUpgrades(),
     muted: readLegacyMute(),
     difficulty: 'standard',
+    runMods: [],
   };
 }
 
@@ -280,6 +431,12 @@ export function loadSave(): PowerSave {
       upgrades[def.id] = sanitizeInt(rawUpgrades[def.id], 0, def.maxLevel, 0);
     }
 
+    const runMods = Array.from(
+      new Set(
+        (Array.isArray(s.runMods) ? s.runMods : []).filter(isModId),
+      ),
+    );
+
     return {
       unlocked,
       equipped,
@@ -290,6 +447,7 @@ export function loadSave(): PowerSave {
       difficulty: isDifficultyId(s.difficulty)
         ? s.difficulty
         : fallback.difficulty,
+      runMods,
     };
   } catch {
     /* corrupted / unavailable storage -> safe defaults */
@@ -369,4 +527,49 @@ export function levelClearReward(
   const base = 40 + Math.max(1, Math.floor(level)) * 20;
   const diff = DIFFICULTY_BY_ID[difficulty] ?? DIFFICULTY_BY_ID.standard;
   return Math.round(base * diff.coinMul);
+}
+
+/* ---------------- Local bests (separate, optional storage) ---------------- */
+
+const BEST_KEY = 'shcw-best-v1';
+
+export interface RunBests {
+  bestScore: number;
+  bestStyle: string;
+  bestLevel: number;
+  clears: number;
+}
+
+function defaultBests(): RunBests {
+  return { bestScore: 0, bestStyle: 'D', bestLevel: 1, clears: 0 };
+}
+
+export function loadBests(): RunBests {
+  const fallback = defaultBests();
+  try {
+    const raw = localStorage.getItem(BEST_KEY);
+    if (!raw) return fallback;
+    const p: unknown = JSON.parse(raw);
+    if (!p || typeof p !== 'object' || Array.isArray(p)) return fallback;
+    const s = p as Record<string, unknown>;
+    return {
+      bestScore: sanitizeInt(s.bestScore, 0, 1_000_000_000, 0),
+      bestStyle:
+        typeof s.bestStyle === 'string' && /^[DCBAS]$/.test(s.bestStyle)
+          ? s.bestStyle
+          : 'D',
+      bestLevel: sanitizeInt(s.bestLevel, 1, 9999, 1),
+      clears: sanitizeInt(s.clears, 0, 1_000_000, 0),
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+export function storeBests(b: RunBests): void {
+  try {
+    localStorage.setItem(BEST_KEY, JSON.stringify(b));
+  } catch {
+    /* storage unavailable */
+  }
 }

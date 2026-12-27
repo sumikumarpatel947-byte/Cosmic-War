@@ -215,6 +215,7 @@ export class WaveManager {
     );
     if (seg) seg.spawned.push(e);
     this.enemies.push(e);
+    (this.scene as unknown as PlaySceneLike).onEnemySpawned?.(e);
     return e;
   }
 
@@ -302,4 +303,5 @@ interface PlaySceneLike {
   groundTopAt?(x: number): number;
   safeGroundX?(x: number, inset?: number): number;
   hasGroundAt?(x: number): boolean;
+  onEnemySpawned?(e: Enemy): void;
 }
